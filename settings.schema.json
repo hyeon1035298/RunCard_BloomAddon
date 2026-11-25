@@ -463,24 +463,32 @@
               "value": "stack",
               "name": {
                 "ko": "세로",
-                "en": "Vertical"
+                "en": "Vertical",
+                "ja": "縦",
+                "zh": "纵向"
               }
             },
             {
               "value": "row",
               "name": {
                 "ko": "가로",
-                "en": "Horizontal"
+                "en": "Horizontal",
+                "ja": "横",
+                "zh": "横向"
               }
             }
           ],
           "name": {
             "ko": "늘어놓기",
-            "en": "Arrangement"
+            "en": "Arrangement",
+            "ja": "並べ方",
+            "zh": "排列方式"
           },
           "about": {
-            "ko": "위·아래 자리에서 카드를 세로로 쌓거나 가로로 한 줄에 놓습니다. 가로면 먼저 온 카드가 모서리에 붙고 다음 카드가 안쪽으로 이어지며, 위·아래 가운데 자리는 가운데에서 양쪽으로 번갈아 늘어납니다. 줄이 화면 너비를 넘으면 오래된 카드부터 알약으로 접힙니다. 가운데 왼쪽·오른쪽 자리는 세로뿐입니다",
-            "en": "Stack cards vertically or arrange them in a horizontal row at top and bottom positions. Horizontally, earlier cards anchor to the corner and newer ones extend inward, or alternate outward from top/bottom center. If the row exceeds screen width, older cards collapse into pills first. Middle left and right positions only stack vertically"
+            "ko": "위·아래 자리에서 카드를 세로로 쌓거나 가로로 한 줄에 놓습니다. 줄이 화면 너비를 넘으면 오래된 카드부터 알약으로 접힙니다. 가운데 왼쪽·오른쪽 자리는 세로뿐입니다",
+            "en": "Stack cards vertically or in a row at top and bottom. If a row exceeds screen width, older cards collapse into pills first. Middle left/right only stacks vertically",
+            "ja": "上下の位置ではカードを縦に積むか横に 1 列で並べます。画面幅を超えると古いカードからピルに折りたたまれます。中央の左右は縦のみです",
+            "zh": "在上下位置可将卡片纵向堆叠或横向排成一行。超出屏幕宽度时，较早的卡片会先折叠为胶囊。左右居中位置仅支持纵向"
           }
         },
         {
@@ -552,11 +560,15 @@
           ],
           "name": {
             "ko": "크기",
-            "en": "Size"
+            "en": "Size",
+            "ja": "サイズ",
+            "zh": "大小"
           },
           "about": {
             "ko": "카드의 크기입니다. 글자와 단추가 함께 커지고, 가장자리 여백은 그대로입니다",
-            "en": "Size of the cards. Text and buttons scale together while the edge margin stays the same"
+            "en": "Size of the cards. Text and buttons scale together while the edge margin stays the same",
+            "ja": "カードのサイズです。文字とボタンが一緒に拡大・縮小され、端の余白は変わりません",
+            "zh": "卡片的大小。文字和按钮会一同缩放，边缘边距保持不变"
           }
         },
         {
@@ -814,11 +826,15 @@
           "default": false,
           "name": {
             "ko": "하위 작업 보기",
-            "en": "Show subtasks"
+            "en": "Show subtasks",
+            "ja": "サブタスクを表示",
+            "zh": "显示子任务"
           },
           "about": {
             "ko": "켜면 하위 에이전트와 하위 세션의 단계도 메인 카드에 보입니다. 끄면 메인 세션의 단계만 보입니다. 하위의 질문과 승인은 어느 쪽이든 메인 카드에 나옵니다",
-            "en": "When enabled, steps from subagents and child sessions also appear on the main card. When disabled, only main session steps are shown. Subtask questions and approvals always appear on the main card"
+            "en": "When enabled, steps from subagents and child sessions also appear on the main card. When disabled, only main session steps are shown. Subtask questions and approvals always appear on the main card",
+            "ja": "オンにするとサブエージェントや子セッションのステップもメインカードに表示され、オフにするとメインのみ表示されます。質問と承認は常にメインカードに出ます",
+            "zh": "开启时子代理和子会话的步骤也会显示在主卡片上，关闭时仅显示主会话步骤。子任务的提问和批准始终显示在主卡片上"
           }
         }
       ]
@@ -918,10 +934,10 @@
             "zh": "折叠样式"
           },
           "about": {
-            "ko": "접힌 카드의 모양입니다. 같은 길이면 모든 알약이 펼친 카드와 같은 너비라 펼쳐도 높이만 바뀌고, 넘치는 글은 줄임표로 줄입니다. 가로로 늘어놓으면 알약은 그보다 짧은 같은 길이라서, 접으면 줄이 줄어듭니다. 내용에 맞춤이면 글에 따라 짧아지거나 길어집니다. 아이콘만이면 동그란 아이콘 하나로 줄어들고, 포인터를 올리면 카드로 펼쳐집니다",
-            "en": "The style of collapsed cards. With Fixed width, every pill matches the expanded card's width so only the height changes when expanded, and overflowing text is truncated with an ellipsis. In a horizontal layout, pills share a shorter fixed width so the row shrinks when collapsed. With Fit to content, pills grow or shrink to fit the text. With Icon only, each card collapses into a round icon and expands into a card on hover",
-            "ja": "折りたたんだカードの形です。同じ幅ではすべてのピルが展開したカードと同じ幅になるため展開しても高さだけが変わり、あふれた文字は省略記号で省略されます。横に並べる場合はそれより短い同じ幅になり、折りたたむと列が縮まります。内容に合わせるでは文字に合わせて長さが変わります。アイコンのみでは丸いアイコン 1 つに縮まり、ポインターを合わせるとカードに広がります",
-            "zh": "折叠卡片的样式。设为统一宽度时，所有胶囊与展开后的卡片同宽，展开时仅高度变化，超出的文字以省略号截断。横向排列时，胶囊采用较短的统一宽度，折叠后整行随之缩短。设为适应内容时，随文字长短伸缩。设为仅图标时，缩小为一个圆形图标，鼠标悬停时展开为卡片"
+            "ko": "내용에 맞춤이면 글에 따라 짧아지거나 길어집니다. 아이콘만이면 동그란 아이콘 하나로 줄어들고, 포인터를 올리면 카드로 펼쳐집니다",
+            "en": "With Fit to content, pills grow or shrink to fit the text. With Icon only, each card collapses into a round icon and expands into a card on hover",
+            "ja": "内容に合わせるでは文字に合わせて長さが変わります。アイコンのみでは丸いアイコン 1 つに縮まり、ポインターを合わせるとカードに広がります",
+            "zh": "设为适应内容时，随文字长短伸缩。设为仅图标时，缩小为一个圆形图标，鼠标悬停时展开为卡片"
           }
         }
       ]
