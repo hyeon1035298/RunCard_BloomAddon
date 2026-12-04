@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
@@ -313,12 +314,15 @@ public:
 
     // Lays the card out and, with a dc, draws it at the dc's transform (DIPs). `ask` is Bloom's request for this
     // session (Phase::Approve), `now` the clock the times are read at, `motion` the changes under way (none: at rest).
+    // `knownBodyH`: the card's height as laid out with these same arguments, when the caller has it (else measured).
     Laid Run(ID2D1DeviceContext* dc, const Card& c, const Ask* ask, View view, const Palette& p, Ms now,
-             const Pointer& ptr, bool ko, bool ring = false, const Motion* motion = nullptr) {
+             const Pointer& ptr, bool ko, bool ring = false, const Motion* motion = nullptr, float knownBodyH = -1) {
         static const Motion kRest;
         const Motion& m = motion ? *motion : kRest;
         // The card's body goes under everything and its height is known only once laid out: measure first.
-        float bodyH = view == View::Card && dc ? Run(nullptr, c, ask, view, p, now, ptr, ko, false, motion).h : kPillH;
+        float bodyH = view != View::Card || !dc ? kPillH
+                      : knownBodyH >= 0     ? knownBodyH
+                                            : Run(nullptr, c, ask, view, p, now, ptr, ko, false, motion).h;
         dc_ = dc;
         p_ = &p;
         ptr_ = ptr;
@@ -502,6 +506,12 @@ public:
     // A folded card as its mark alone, in a circle (pill.width = icon): no words and no clock until it opens.
     void IconPill(bool on) { iconPill_ = on; }
 
+    // Lets go of what it keeps between draws (text formats, the round stroke): a lost device, made again as needed.
+    void Reset() {
+        formats_.clear();
+        round_.Reset();
+    }
+
 private:
     ID2D1Factory* d2d_;
     IDWriteFactory* dwrite_;
@@ -522,6 +532,21 @@ private:
     const wchar_t* icons_;
     const wchar_t* mono_;
     ComPtr<ID2D1PathGeometry> claude_;  // kClaudeMark, made at the first draw
+    ComPtr<ID2D1StrokeStyle> round_;    // round caps and joins, made at the first use (Round)
+    // Text formats as Format makes them, kept: a card is laid out and drawn many times with the same few. A wrapping
+    // one and a centred one are formats of their own (each is set once, when made); `dots` is the ellipsis for the
+    // plain one's layouts.
+    enum class Fmt { Plain, Wrap, Centre };
+    struct Kept {
+        std::wstring family;
+        float size;
+        DWRITE_FONT_WEIGHT weight;
+        Fmt kind;
+        ComPtr<IDWriteTextFormat> f;
+        ComPtr<IDWriteInlineObject> dots;
+        bool dotsTried = false;
+    };
+    std::deque<Kept> formats_;  // (a deque: a Kept stays where it is as more come)
 
     // ---- words ----
 
@@ -665,34 +690,44 @@ private:
         dc_->DrawRoundedRectangle(rr, brush_.Get(), 1);
     }
 
-    ComPtr<IDWriteTextFormat> Format(float size, DWRITE_FONT_WEIGHT weight, const wchar_t* family = L"Segoe UI") {
+    // The format for the words (kept: formats_). Plain: one line, centred in its height; Wrap: lines wrapped from the
+    // top; Centre: plain and centred across too (a glyph).
+    Kept* Format(float size, DWRITE_FONT_WEIGHT weight, const wchar_t* family = L"Segoe UI", Fmt kind = Fmt::Plain) {
+        for (Kept& k : formats_)
+            if (k.size == size && k.weight == weight && k.kind == kind && k.family == family) return &k;
         ComPtr<IDWriteTextFormat> f;
         dwrite_->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size,
                                   L"", &f);
-        if (!f) return f;
+        if (!f) return nullptr;
         si::draw_impl::SetFallback(f.Get(), fallback_.Get());
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        return f;
+        if (kind == Fmt::Wrap) {
+            if (FAILED(f->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK))) f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        } else if (kind == Fmt::Centre) {
+            f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        formats_.push_back({family, size, weight, kind, std::move(f)});
+        return &formats_.back();
     }
 
     ComPtr<IDWriteTextLayout> Layout(const std::wstring& s, float w, float h, float size, DWRITE_FONT_WEIGHT weight,
                                      bool tabular, bool wrap = false, const wchar_t* family = L"Segoe UI") {
-        auto f = Format(size, weight, family);
+        Kept* k = Format(size, weight, family, wrap ? Fmt::Wrap : Fmt::Plain);
         ComPtr<IDWriteTextLayout> l;
-        if (!f) return l;
-        if (wrap) {
-            if (FAILED(f->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK))) f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        }
-        dwrite_->CreateTextLayout(s.c_str(), UINT32(s.size()), f.Get(), std::max(w, 1.0f), std::max(h, 1.0f), &l);
+        if (!k) return l;
+        dwrite_->CreateTextLayout(s.c_str(), UINT32(s.size()), k->f.Get(), std::max(w, 1.0f), std::max(h, 1.0f), &l);
         if (!l) return l;
         DWRITE_TEXT_RANGE all{0, UINT32(s.size())};
         if (tabular && tabular_) l->SetTypography(tabular_.Get(), all);
         if (!wrap) {
             DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-            ComPtr<IDWriteInlineObject> dots;
-            if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(f.Get(), &dots))) l->SetTrimming(&trim, dots.Get());
+            if (!k->dotsTried) {
+                k->dotsTried = true;
+                dwrite_->CreateEllipsisTrimmingSign(k->f.Get(), &k->dots);
+            }
+            if (k->dots) l->SetTrimming(&trim, k->dots.Get());
         }
         return l;
     }
@@ -750,12 +785,11 @@ private:
 
     void Glyph(wchar_t g, float x, float y, float w, float h, uint32_t argb, float size) {
         if (!dc_) return;
-        auto f = Format(size, DWRITE_FONT_WEIGHT_NORMAL, icons_);
-        if (!f) return;
-        f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        Kept* k = Format(size, DWRITE_FONT_WEIGHT_NORMAL, icons_, Fmt::Centre);
+        if (!k) return;
         Color(argb);
         wchar_t s[2] = {g, 0};
-        dc_->DrawText(s, 1, f.Get(), {x, y, x + w, y + h}, brush_.Get());
+        dc_->DrawText(s, 1, k->f.Get(), {x, y, x + w, y + h}, brush_.Get());
     }
 
     // The mark: a small round tile with a spark in the accent; a check when done, a square when stopped; a dot
@@ -765,14 +799,11 @@ private:
         const Palette& p = *p_;
         Color(p.btnHover);
         dc_->FillEllipse({at, kMark / 2, kMark / 2}, brush_.Get());
-        ComPtr<ID2D1StrokeStyle> round;
-        d2d_->CreateStrokeStyle({D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-                                 10, D2D1_DASH_STYLE_SOLID, 0},
-                                nullptr, 0, &round);
+        ID2D1StrokeStyle* round = Round();
         Color(p.text);
         float r = 3.6f;
-        dc_->DrawLine({at.x - r, at.y - r}, {at.x + r, at.y + r}, brush_.Get(), 1.6f, round.Get());
-        dc_->DrawLine({at.x - r, at.y + r}, {at.x + r, at.y - r}, brush_.Get(), 1.6f, round.Get());
+        dc_->DrawLine({at.x - r, at.y - r}, {at.x + r, at.y + r}, brush_.Get(), 1.6f, round);
+        dc_->DrawLine({at.x - r, at.y + r}, {at.x + r, at.y - r}, brush_.Get(), 1.6f, round);
     }
 
     void Mark(D2D1_POINT_2F at, Phase phase, const Card& c, bool ring, const Motion& m) {
@@ -816,7 +847,7 @@ private:
                 sink->EndFigure(D2D1_FIGURE_END_OPEN);
                 sink->Close();
                 Color(p.text);
-                dc_->DrawGeometry(arc.Get(), brush_.Get(), kRingW, Round().Get());
+                dc_->DrawGeometry(arc.Get(), brush_.Get(), kRingW, Round());
             }
         }
         if (phase == Phase::Approve || phase == Phase::Ask || c.asking || !c.subAsk.empty()) {
@@ -832,12 +863,13 @@ private:
         }
     }
 
-    ComPtr<ID2D1StrokeStyle> Round() {
-        ComPtr<ID2D1StrokeStyle> round;
-        d2d_->CreateStrokeStyle({D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-                                 10, D2D1_DASH_STYLE_SOLID, 0},
-                                nullptr, 0, &round);
-        return round;
+    // Round caps and joins (kept: round_).
+    ID2D1StrokeStyle* Round() {
+        if (!round_)
+            d2d_->CreateStrokeStyle({D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
+                                     10, D2D1_DASH_STYLE_SOLID, 0},
+                                    nullptr, 0, &round_);
+        return round_.Get();
     }
 
     // Claude's mark, in the accent as the spark was (Bloom's, its dark or light tone).
@@ -865,7 +897,7 @@ private:
             sink->AddLine({at.x + 4.4f, at.y - 3.0f});
             sink->EndFigure(D2D1_FIGURE_END_OPEN);
             sink->Close();
-            dc_->DrawGeometry(tick.Get(), brush_.Get(), 1.6f, Round().Get());
+            dc_->DrawGeometry(tick.Get(), brush_.Get(), 1.6f, Round());
         }
     }
 
@@ -1204,15 +1236,12 @@ private:
 
     // The design's open arrow: a north-east arrow, 8 DIPs, its centre left at (x, cy).
     void Arrow(float x, float cy, uint32_t argb) {
-        ComPtr<ID2D1StrokeStyle> round;
-        d2d_->CreateStrokeStyle({D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-                                 10, D2D1_DASH_STYLE_SOLID, 0},
-                                nullptr, 0, &round);
+        ID2D1StrokeStyle* round = Round();
         Color(argb);
         float a = x, b = cy + 4, e = x + 8, f = cy - 4;
-        dc_->DrawLine({a, b}, {e, f}, brush_.Get(), 1.3f, round.Get());
-        dc_->DrawLine({e - 5.5f, f}, {e, f}, brush_.Get(), 1.3f, round.Get());
-        dc_->DrawLine({e, f}, {e, f + 5.5f}, brush_.Get(), 1.3f, round.Get());
+        dc_->DrawLine({a, b}, {e, f}, brush_.Get(), 1.3f, round);
+        dc_->DrawLine({e - 5.5f, f}, {e, f}, brush_.Get(), 1.3f, round);
+        dc_->DrawLine({e, f}, {e, f + 5.5f}, brush_.Get(), 1.3f, round);
     }
 
     // A pill button; returns its right edge.

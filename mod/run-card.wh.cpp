@@ -432,8 +432,14 @@ std::optional<AccentPair> BloomAccent(const std::wstring& key, const std::wstrin
     return std::nullopt;
 }
 
-std::wstring BloomSettingsPath() {
-    return KnownFolder(FOLDERID_RoamingAppData) + L"\\Bloom\\settings.json";
+// Looked at every tick: the folder is looked up once (again only while it could not be).
+const std::wstring& BloomSettingsPath() {
+    static std::wstring path;
+    if (path.empty()) {
+        std::wstring roaming = KnownFolder(FOLDERID_RoamingAppData);
+        if (!roaming.empty()) path = roaming + L"\\Bloom\\settings.json";
+    }
+    return path;
 }
 
 // What the cards take from Bloom's settings.json: its accent, and its glass (유리 효과 "transparency": "system" or
@@ -670,6 +676,9 @@ constexpr int kEdgeRescan = 4;     // ... and its windows are looked for again e
 // clear of what it covered meanwhile.
 constexpr double kEdgeBackMs = 3000;
 constexpr UINT kTickMs = 1000;    // the clocks move by the second
+// With no card and none waiting to come, nothing on screen moves: the tick slows to this, and a snapshot, Bloom's line
+// or a settings change catches up on what it reads first (CatchUp), so a card comes as soon as it would have.
+constexpr UINT kIdleTickMs = 5000;
 constexpr int kStatusEvery = 2;   // status files are looked at every second tick
 constexpr UINT kLeaveMs = 300;    // a card the pointer left folds this much later
 constexpr int kMorphMs = int(rc::kOpenMs);  // a card opening, the stack moving
@@ -687,7 +696,7 @@ constexpr double kCanAgainMs[] = {2000, 10000};
 // A T3 session's question Bloom had no choices for is asked for again this long after the first ask: T3 Code may put
 // the question up a moment after the transcript says the session waits.
 constexpr double kQuestionAgainMs[] = {1500, 5000, 15000};
-constexpr int kRescanTicks = 300;  // the Claude folders are looked for again every five minutes
+constexpr int kRescanTicks = 300;  // the Claude folders are looked for again every five minutes (in ticks of kTickMs)
 // Bloom's `kin` (a session's parent and sub-sessions in T3 Code): asked when a card comes and this often while it is
 // there; a new card waits this long for the answer (a sub-session's gets none of its own), once Bloom answers `kin`.
 constexpr double kKinEveryMs = 3000;
@@ -806,7 +815,10 @@ private:
     std::map<std::string, rc::SubNumbers> subNos_;  // each card's subs' numbers for its turn ("[S1]"), by session
     bool kinHeard_ = false;  // this Bloom answers `kin`: a new card waits a moment for its answer
     uint64_t arrivals_ = 0;
-    int ticks_ = 0;
+    double statusAt_ = 0, rescanAt_ = 0, tickAt_ = 0;  // when the tick last read the status files, the folders, all (Tick)
+    bool idle_ = false;        // no card and none waiting: the tick is kIdleTickMs (Pace)
+    size_t waiting_ = 0;       // new cards waiting for Bloom's `kin` at the last Update
+    bool edgeTimer_ = false;   // kEdgeTimer runs: only while cards are shown
     bool hidden_ = false;
 
     HWND hwnd_ = nullptr;
@@ -851,6 +863,11 @@ private:
     std::unique_ptr<rc::Painter> painter_;
     HANDLE frameTimer_ = nullptr;
     bool framing_ = false;
+    // The working rings' turn: one angle composition animates (0 to 360 every kRingTurnMs) while any ring is shown,
+    // each ring's rotation bound to it, so all turn on one beat with no frames of ours.
+    wuc::CompositionPropertySet beat_{nullptr};
+    wuc::ExpressionAnimation ringTurn_{nullptr};
+    bool beating_ = false;
 
     winrt::Windows::System::DispatcherQueueController queue_{nullptr};
     wuc::Compositor comp_{nullptr};
@@ -866,6 +883,10 @@ private:
 
     // ---- helpers ----
     void ReadLook(bool force);
+    void TickBody(bool rescan = true);
+    void CatchUp();
+    void Pace();
+    void EdgeTimer(bool on);
     void Frost(bool light, float amount);
     wuc::CompositionBrush GlassBrush() const;
     void StartReaders();
@@ -875,7 +896,7 @@ private:
     void Place();
     void Update();
     void Layout();
-    void Draw(Slot& s, rc::View view);
+    void Draw(Slot& s, rc::View view, const rc::Size* measured = nullptr, double at = -1);
     void MakeVisuals(Slot& s);
     void Spin(Slot& s, bool on);
     void Shine(Slot& s);
@@ -887,7 +908,7 @@ private:
     void FadeOut(Slot& s);
     void SetRegion(bool moving);
     void ArmFrames();
-    std::string KeyOf(const Slot& s, rc::View view) const;
+    std::string KeyOf(const Slot& s, rc::View view, double now) const;
     Slot* Find(const std::string& id);
     std::string CardFor(const std::string& session) const;
     std::wstring SubWho(const std::string& session) const;
@@ -1031,9 +1052,9 @@ bool App::Start() {
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     StartReaders();
     ReadStatus();
+    statusAt_ = rescanAt_ = tickAt_ = Tick();
     link_.Start(hwnd_, kLinkMsg);
-    SetTimer(hwnd_, kTickTimer, kTickMs, nullptr);
-    SetTimer(hwnd_, kEdgeTimer, kEdgeMs, nullptr);
+    SetTimer(hwnd_, kTickTimer, kTickMs, nullptr);  // kEdgeTimer: once there are cards (Layout)
     Wh_Log(L"started: %d folders", int(folders_.size()));
     return true;
 }
@@ -1057,6 +1078,8 @@ void App::Stop() {
     step(L"composition", [&] {
         rootVisual_ = nullptr;
         moves_ = nullptr;
+        ringTurn_ = nullptr;
+        beat_ = nullptr;
         frost_ = nullptr;
         backdrop_ = nullptr;
         if (target_) target_.Root(nullptr);
@@ -1365,6 +1388,7 @@ void App::Update() {
             if (link_.Send(rc::SessionLine("kin", id))) kinAsked_[id] = tick;
         }
     for (const std::string& id : waiting) seen.erase(id);
+    waiting_ = waiting.size();
     // Bloom's requests for sessions no longer shown go back to Bloom.
     for (auto it = asks_.begin(); it != asks_.end();) {
         if (!seen.count(it->first)) {
@@ -1457,9 +1481,10 @@ void App::Update() {
                  }),
                  slots_.end());
     Layout();
+    Pace();
 }
 
-std::string App::KeyOf(const Slot& s, rc::View view) const {
+std::string App::KeyOf(const Slot& s, rc::View view, double now) const {
     const rc::Card& c = s.card;
     std::string k = std::to_string(int(view)) + "|" + std::to_string(int(c.phase)) + "|" + std::to_string(lookId_) + "|" +
                     std::to_string(scale_) + std::to_string(int(PillW())) + "|" + std::to_string(c.filesChanged) + "|" + std::to_string(c.asking) + std::to_string(c.stoppable) +
@@ -1472,8 +1497,11 @@ std::string App::KeyOf(const Slot& s, rc::View view) const {
         k += "|" + Narrow(st.done) + (st.endedAt ? std::to_string(*st.endedAt) : "r") + (st.sub ? "s" + std::to_string(st.subNo) : "");
     k += "|kids" + std::to_string(c.kidsRunning) + "," + std::to_string(c.agentsRunning) + std::to_string(cfg_.subtasks) +
          Narrow(c.subAsk);
-    // A clock that moves (the turn runs, or its subs work on) is part of the picture.
-    if (!c.turnEnd || rc::SubsAtWork(c) > 0) k += "|t" + std::to_string(int64_t(Now() / 1000));
+    // A clock that moves (the turn runs, or its subs work on) is part of the picture; a pill of the mark alone has none.
+    bool clockless = view == rc::View::Pill && cfg_.fold == Config::Fold::Icon;
+    if (!c.turnEnd || rc::SubsAtWork(c) > 0) {
+        if (!clockless) k += "|t" + std::to_string(int64_t(now / 1000));
+    }
     else k += "|e" + std::to_string(std::max(*c.turnEnd, c.subsEnd));
     auto a = asks_.find(s.id);
     if (a != asks_.end()) {
@@ -1506,11 +1534,13 @@ void App::Layout() {
     };
     std::vector<rc::Size> sizes;
     for (Slot* s : list) sizes.push_back(sizeOf(s));
-    // Clear of what lies along the monitor's edges (PillTaskbar's islands, a taskbar slid out).
-    if (edgesStale_) {
+    // Clear of what lies along the monitor's edges (PillTaskbar's islands, a taskbar slid out): read only with cards
+    // (room_ is used only for them), and followed (kEdgeTimer) only while they are shown.
+    if (edgesStale_ && !list.empty()) {
         edges_ = EdgesNow();
         edgesStale_ = false;
     }
+    EdgeTimer(!list.empty() && !hidden_);
     // A stack, or a row at a top or bottom place.
     bool across = rc::Across(cfg_.anchor, cfg_.row);
     auto lay = [&](rc::Box a) {
@@ -1549,7 +1579,7 @@ void App::Layout() {
                     s.pillW = from.w;
                     s.animating = true;
                 }
-                Draw(s, rc::View::Card);
+                Draw(s, rc::View::Card, &sizes[i], now);
                 if (s.placed) AnimateClip(s, from, rc::kPillH / 2, to, rc::kRadius, rc::kOpenMs, rc::kEase);
             } else {
                 // Folds: the card stays drawn while its clip closes to the pill (its body going back into the
@@ -1563,7 +1593,7 @@ void App::Layout() {
                     s.animating = true;
                     SetTimer(hwnd_, kMorphTimer, kFoldMs + 20, nullptr);
                 } else {
-                    Draw(s, rc::View::Pill);
+                    Draw(s, rc::View::Pill, &sizes[i], now);
                 }
             }
         }
@@ -1588,7 +1618,9 @@ void App::Layout() {
                 s.clipTo = {b.w, b.h};
             }
         }
-        if (resized || KeyOf(s, view) != s.key) Draw(s, view);
+        // Measured above as it is wanted (a folding card is drawn as a card: measured again).
+        bool asMeasured = view == (s.wantOpen ? rc::View::Card : rc::View::Pill);
+        if (resized || KeyOf(s, view, now) != s.key) Draw(s, view, asMeasured ? &sizes[i] : nullptr, now);
         bool newPlace = !s.placed || s.box.x != b.x || s.box.y != b.y || s.box.w != b.w || s.box.h != b.h;
         moved = moved || newPlace;
         s.from = s.placed && newPlace ? s.box : b;
@@ -1672,11 +1704,15 @@ void App::MakeVisuals(Slot& s) {
     rootVisual_.Children().InsertAtTop(s.root);
 }
 
-void App::Draw(Slot& s, rc::View view) {
-    double now = Now(), tick = Tick();
+// `measured`: the card's size at rest as Layout just measured it for this view, at `at` (its Now); else measured here.
+void App::Draw(Slot& s, rc::View view, const rc::Size* measured, double at) {
+    double now = measured && at >= 0 ? at : Now(), tick = Tick();
     auto a = asks_.find(s.id);
     const rc::Ask* ask = a != asks_.end() ? &a->second : nullptr;
-    rc::Laid L = painter_->Run(nullptr, s.card, ask, view, look_, rc::Ms(now), s.ptr, g_korean);
+    rc::Size L = measured ? *measured : [&] {
+        rc::Laid m = painter_->Run(nullptr, s.card, ask, view, look_, rc::Ms(now), s.ptr, g_korean);
+        return rc::Size{m.w, m.h};
+    }();
     // A pill narrowing is drawn wider than it ends while it goes there.
     float lw = view == rc::View::Pill && tick < s.sizeAt + rc::kRowsMs ? std::max(L.w, s.wasW) : L.w;
     int w = std::max(1, int(std::ceil(lw * scale_))), h = std::max(1, int(std::ceil(L.h * scale_)));
@@ -1697,14 +1733,16 @@ void App::Draw(Slot& s, rc::View view) {
     dc->SetTransform(D2D1::Matrix3x2F::Scale(scale_, scale_) * D2D1::Matrix3x2F::Translation(float(offset.x), float(offset.y)));
     try {
         rc::Motion m = MotionOf(s, tick);
-        s.laid = painter_->Run(dc.get(), s.card, ask, view, look_, rc::Ms(now), s.ptr, g_korean, false, &m);
+        // The body's height: the size at rest, unless rows or 보내기's row are on their way (only those move it).
+        float bodyH = view == rc::View::Card && m.rows >= 1 && m.say >= 1 ? L.h : -1;
+        s.laid = painter_->Run(dc.get(), s.card, ask, view, look_, rc::Ms(now), s.ptr, g_korean, false, &m, bodyH);
     } catch (...) {
         Wh_Log(L"paint failed");
     }
     hr = sdi->EndDraw();
     if (DeviceLost(hr)) Recover();
     s.drawn = view;
-    s.key = KeyOf(s, view);
+    s.key = KeyOf(s, view, now);
     s.sprite.Size({float(w), float(h)});
     if (s.glass) s.glass.Size({float(w), float(h)});  // the clip gives it the card's shape
     s.ring.Size({float(w), float(h)});
@@ -1720,6 +1758,29 @@ void App::Spin(Slot& s, bool on) {
     if (on == s.spinning) return;
     s.spinning = on;
     s.ring.IsVisible(on);
+    bool any = std::any_of(slots_.begin(), slots_.end(), [](const auto& k) { return k->spinning; });
+    if (any && !beating_) {
+        if (!beat_) {
+            beat_ = comp_.CreatePropertySet();
+            beat_.InsertScalar(L"Angle", 0);
+            ringTurn_ = comp_.CreateExpressionAnimation(L"beat.Angle");
+            ringTurn_.SetReferenceParameter(L"beat", beat_);
+        }
+        auto linear = comp_.CreateLinearEasingFunction();
+        auto turn = comp_.CreateScalarKeyFrameAnimation();
+        turn.InsertKeyFrame(0, 0, linear);
+        turn.InsertKeyFrame(1, 360, linear);
+        turn.Duration(std::chrono::milliseconds(int64_t(kRingTurnMs)));
+        turn.IterationBehavior(wuc::AnimationIterationBehavior::Forever);
+        beat_.StartAnimation(L"Angle", turn);
+        beating_ = true;
+    }
+    if (on) s.ring.StartAnimation(L"RotationAngleInDegrees", ringTurn_);
+    else s.ring.StopAnimation(L"RotationAngleInDegrees");
+    if (!any && beating_) {
+        beat_.StopAnimation(L"Angle");
+        beating_ = false;
+    }
 }
 
 // The light over a working headline (rc::Laid::shine, drawn in its resting tone): its words drawn bright in a surface
@@ -1978,10 +2039,10 @@ void App::SetRegion(bool moving) {
     SetWindowRgn(hwnd_, all, TRUE);
 }
 
-// The ring turns while a card works, and a card changing is drawn again: a frame every 1/60 s, none at rest.
+// A card changing is drawn again: a frame every 1/60 s, none at rest (the rings turn in composition: Spin).
 void App::ArmFrames() {
     bool any = false;
-    for (auto& s : slots_) any = any || s->spinning || s->animating;
+    for (auto& s : slots_) any = any || (s->animating && !s->gone);
     if (any == framing_) return;
     framing_ = any;
     if (any) {
@@ -1996,23 +2057,21 @@ void App::ArmFrames() {
 void App::OnFrame() {
     if (!framing_) return;
     double now = Tick();
-    float angle = float(std::fmod(now / kRingTurnMs, 1.0) * 360.0);
     bool any = false;
     for (auto& s : slots_) {
-        if (s->spinning) s->ring.RotationAngleInDegrees(angle);
         if (s->animating && !s->gone) {
             // Its last frame is the card at rest.
             s->animating = Moving(*s, now);
             Draw(*s, s->open || s->foldAt > now ? rc::View::Card : rc::View::Pill);
         }
-        any = any || s->spinning || (s->animating && !s->gone);
+        any = any || (s->animating && !s->gone);
     }
     if (!editFor_.empty()) PlaceEdit();  // 보내기's box arrived: its edit box over it (PlaceEdit)
     if (!any) {
         framing_ = false;
         return;
     }
-    // The next frame on the next 1/60 s boundary, so the turning keeps one beat.
+    // The next frame on the next 1/60 s boundary.
     double next = kFrameMs - std::fmod(now, kFrameMs);
     LARGE_INTEGER due{};
     due.QuadPart = -int64_t(std::max(1.0, next) * 10000);
@@ -2022,6 +2081,7 @@ void App::OnFrame() {
 void App::Recover() {
     // A lost device: make a new one and draw every card again.
     try {
+        painter_->Reset();
         device_ = CreateDevice(d2d_.get(), d3d_);
         graphics_.as<interop::ICompositorInterop>();
         com_ptr<IUnknown> unknown;
@@ -2048,10 +2108,12 @@ void App::Recover() {
 void App::OnSnapshot(size_t folder, std::shared_ptr<const si::Snapshot> s) {
     if (folder >= folders_.size()) return;
     folders_[folder].snap = std::move(s);
+    CatchUp();
     Update();
 }
 
 void App::OnSettings() {
+    CatchUp();
     Config old = cfg_;
     cfg_ = ReadConfig();
     FoldShape();
@@ -2066,6 +2128,7 @@ void App::OnSettings() {
 
 void App::OnLink(WPARAM what, std::string* line) {
     std::unique_ptr<std::string> own(line);
+    CatchUp();
     if (what == rc::Link::kUp) {
         link_.Send(std::string("{\"t\":\"hello\",\"v\":1,\"approvals\":") + (cfg_.approvals ? "true" : "false") + "}");
         for (auto& s : slots_) s->canAsked = false;  // asked again of this Bloom (Update)
@@ -2801,8 +2864,8 @@ std::vector<rc::Box> App::EdgesNow() {
     return now;
 }
 
-// Every kEdgeMs: with cards shown, a shape that opened, closed or moved lays them out again; without, nothing is read
-// (the next layout reads it first).
+// Every kEdgeMs while cards are shown (Layout starts and stops it): a shape that opened, closed or moved lays them out
+// again; without, nothing is read (the next layout with cards reads it first).
 void App::CheckEdges() {
     if (hidden_ || std::none_of(slots_.begin(), slots_.end(), [](const auto& s) { return !s->gone; })) {
         edgesStale_ = true;
@@ -2831,6 +2894,7 @@ void App::CheckFullscreen() {
     hidden_ = full;
     ShowWindow(hwnd_, full ? SW_HIDE : SW_SHOWNOACTIVATE);
     if (full) {
+        EdgeTimer(false);  // shown again: the next layout starts it
         Detach(false);
         // Bloom's requests go back to Bloom's own cards while the cards are away.
         for (auto& [session, a] : asks_)
@@ -2842,6 +2906,59 @@ void App::CheckFullscreen() {
         Shine(*s);
     }
     ArmFrames();
+}
+
+// ---- the tick ------------------------------------------------------------------------------------------------
+
+// What the tick reads before its Update: the status files every kStatusEvery ticks' time, the Claude folders every
+// kRescanTicks' (on the tick alone: readers started anew drop the snapshots on their way), Bloom's look, and whether a
+// full-screen window covers the cards.
+void App::TickBody(bool rescan) {
+    double t = Tick();
+    tickAt_ = t;
+    // Due at the tick it falls on (a tick may come a little early or late).
+    auto due = [&](double since, int ticks) { return t - since >= ticks * double(kTickMs) - kTickMs / 2.0; };
+    if (due(statusAt_, kStatusEvery)) {
+        statusAt_ = t;
+        ReadStatus();
+    }
+    if (rescan && due(rescanAt_, kRescanTicks)) {
+        rescanAt_ = t;
+        auto now = ConfigFolders();
+        std::vector<std::wstring> had;
+        for (auto& f : folders_) had.push_back(f.dir);
+        if (now != had) {
+            StopReaders();
+            StartReaders();
+        }
+    }
+    ReadLook(false);
+    CheckFullscreen();
+}
+
+// While the tick is slow (idle_), what it reads may be older than a tick: read now, before an Update that may bring a
+// card, as the tick at kTickMs would have had it.
+void App::CatchUp() {
+    if (idle_ && Tick() - tickAt_ >= kTickMs) TickBody(false);
+}
+
+// The tick at kTickMs while a card is shown or waits to come (its clock, its wait for Bloom's `kin`), else kIdleTickMs.
+void App::Pace() {
+    bool idle = slots_.empty() && waiting_ == 0;
+    if (idle == idle_ || !hwnd_) return;
+    idle_ = idle;
+    SetTimer(hwnd_, kTickTimer, idle ? kIdleTickMs : kTickMs, nullptr);
+}
+
+void App::EdgeTimer(bool on) {
+    if (on == edgeTimer_ || !hwnd_) return;
+    edgeTimer_ = on;
+    if (on) {
+        SetTimer(hwnd_, kEdgeTimer, kEdgeMs, nullptr);
+    } else {
+        KillTimer(hwnd_, kEdgeTimer);
+        edgesStale_ = true;
+    }
 }
 
 // ---- window procedure -------------------------------------------------------------------------------------
@@ -2876,18 +2993,7 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             case WM_TIMER:
                 if (!self) break;
                 if (wParam == kTickTimer) {
-                    if (++self->ticks_ % kStatusEvery == 0) self->ReadStatus();
-                    if (self->ticks_ % kRescanTicks == 0) {
-                        auto now = ConfigFolders();
-                        std::vector<std::wstring> had;
-                        for (auto& f : self->folders_) had.push_back(f.dir);
-                        if (now != had) {
-                            self->StopReaders();
-                            self->StartReaders();
-                        }
-                    }
-                    self->ReadLook(false);
-                    self->CheckFullscreen();
+                    self->TickBody();
                     self->Update();
                 } else if (wParam == kLeaveTimer) {
                     KillTimer(hwnd, kLeaveTimer);
