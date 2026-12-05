@@ -156,6 +156,7 @@ extern "C" HRESULT WINAPI CreateDispatcherQueueController(DispatcherQueueOptions
 #include <winrt/Windows.UI.h>
 #include <winrt/base.h>
 
+#include "bloom_accent.h"
 #include "si/si_store.h"
 #include "rc_draw.h"
 #include "rc_glass.h"
@@ -378,69 +379,17 @@ Config ReadConfig() {
 
 // ============================================================================
 // Bloom's accent (its settings.json: "accent", a preset, or "custom" with "accentCustom" #RRGGBB, the light
-// theme's colour), with Bloom's own pairs.
+// theme's colour): the pairs and their reading are common/bloom_accent.h's.
 // ============================================================================
 
-struct AccentPair {
-    uint32_t dark, light;
-};
-
-void ToHsl(uint32_t argb, double& h, double& s, double& l) {
-    double r = BYTE(argb >> 16) / 255.0, g = BYTE(argb >> 8) / 255.0, b = BYTE(argb) / 255.0;
-    double hi = std::max({r, g, b}), lo = std::min({r, g, b}), d = hi - lo;
-    l = (hi + lo) / 2;
-    s = d == 0 ? 0 : d / (1 - std::fabs(2 * l - 1));
-    h = d == 0 ? 0 : hi == r ? 60 * std::fmod((g - b) / d + 6, 6) : hi == g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
-}
-
-uint32_t FromHsl(double h, double s, double l) {
-    double c = (1 - std::fabs(2 * l - 1)) * s, x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = l - c / 2;
-    double r = 0, g = 0, b = 0;
-    int k = int(h / 60) % 6;
-    if (k == 0) r = c, g = x;
-    else if (k == 1) r = x, g = c;
-    else if (k == 2) g = c, b = x;
-    else if (k == 3) g = x, b = c;
-    else if (k == 4) r = x, b = c;
-    else r = c, b = x;
-    auto byte = [&](double v) { return uint32_t(std::lround(std::clamp(v + m, 0.0, 1.0) * 255)); };
-    return 0xFF000000u | byte(r) << 16 | byte(g) << 8 | byte(b);
-}
-
-std::optional<AccentPair> BloomAccent(const std::wstring& key, const std::wstring& custom) {
-    struct Preset {
-        PCWSTR key;
-        AccentPair pair;
-    };
-    static constexpr Preset kPresets[] = {
-        {L"rose", {0xFFFF7A9E, 0xFFE04E78}},      {L"lavender", {0xFFB49CFF, 0xFF7B5BDB}},
-        {L"sky", {0xFF72B6FF, 0xFF2F72D6}},       {L"mint", {0xFF5ED3AE, 0xFF168F6C}},
-        {L"tangerine", {0xFFFF9B5E, 0xFFD9652A}}, {L"lemon", {0xFFEDC94F, 0xFFA87C00}},
-        {L"gray", {0xFFE4E4E4, 0xFF2E2E2E}},
-    };
-    if (key == L"custom") {
-        std::wstring t = custom;
-        if (!t.empty() && t[0] == L'#') t.erase(0, 1);
-        if (t.size() != 6 || t.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos) return std::nullopt;
-        uint32_t light = 0xFF000000u | uint32_t(wcstoul(t.c_str(), nullptr, 16));
-        double h, s, l;
-        ToHsl(light, h, s, l);
-        return AccentPair{FromHsl(h, s, std::max(l, std::min(0.86, l + 0.18))), light};
-    }
-    for (auto& p : kPresets)
-        if (key == p.key) return p.pair;
-    return std::nullopt;
-}
+using bloom::AccentPair;
 
 // Looked at every tick: the folder is looked up once (again only while it could not be). The test program gives a
 // file of its own (RUN_CARD_BLOOM), so a test never reads Bloom's.
 const std::wstring& BloomSettingsPath() {
     static std::wstring path;
     if (path.empty() && TestMode()) path = Env(L"RUN_CARD_BLOOM");
-    if (path.empty()) {
-        std::wstring roaming = KnownFolder(FOLDERID_RoamingAppData);
-        if (!roaming.empty()) path = roaming + L"\\Bloom\\settings.json";
-    }
+    if (path.empty()) path = bloom::SettingsPath();
     return path;
 }
 
@@ -448,7 +397,7 @@ const std::wstring& BloomSettingsPath() {
 // "off"; 유리 투명도 "glassTransparency", 15-75, default 30) and its style ("uiStyle": "dew" is 이슬; anything else,
 // or no key as an older Bloom writes none, the default).
 struct BloomPrefs {
-    AccentPair accent{0xFFFF7A9E, 0xFFE04E78};
+    AccentPair accent = bloom::kDefaultAccent;
     bool transparency = true;
     int glassTransparency = 30;
     bool dew = false;
@@ -464,7 +413,7 @@ BloomPrefs ReadBloom() {
                    ? std::wstring(o.GetNamedString(name))
                    : std::wstring(fallback);
     };
-    b.accent = BloomAccent(str(L"accent", L"rose"), str(L"accentCustom", L"")).value_or(b.accent);
+    b.accent = bloom::ResolveAccent(str(bloom::kSettingsAccent, bloom::kAccentPresets[0].key), str(bloom::kSettingsAccentCustom, L"")).value_or(b.accent);
     b.transparency = str(L"transparency", L"system") != L"off";
     if (o.HasKey(L"glassTransparency") && o.GetNamedValue(L"glassTransparency").ValueType() == wdj::JsonValueType::Number)
         b.glassTransparency = int(std::lround(o.GetNamedNumber(L"glassTransparency")));
