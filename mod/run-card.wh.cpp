@@ -2884,14 +2884,21 @@ void App::CheckFullscreen() {
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(monitor_, &mi);
     bool full = false;
+    QUERY_USER_NOTIFICATION_STATE st{};
     if (fg && fg != hwnd_ && MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == monitor_ && !IsShellWindow(fg) &&
         CoversMonitor(fg, mi.rcMonitor) && !IsZoomed(fg)) {
-        QUERY_USER_NOTIFICATION_STATE st{};
-        full = SUCCEEDED(SHQueryUserNotificationState(&st)) &&
-               (st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_BUSY || st == QUNS_PRESENTATION_MODE);
+        full = SUCCEEDED(SHQueryUserNotificationState(&st)) && rc::FullscreenApp(GetWindowLongPtrW(fg, GWL_STYLE), st);
     }
     if (full == hidden_) return;
     hidden_ = full;
+    if (full) {
+        WCHAR name[64] = L"";
+        GetClassNameW(fg, name, ARRAYSIZE(name));
+        Wh_Log(L"away for a fullscreen app: %ls, style %08X, state %d", name, unsigned(GetWindowLongPtrW(fg, GWL_STYLE)),
+               int(st));
+    } else {
+        Wh_Log(L"back from a fullscreen app");
+    }
     ShowWindow(hwnd_, full ? SW_HIDE : SW_SHOWNOACTIVATE);
     if (full) {
         EdgeTimer(false);  // shown again: the next layout starts it

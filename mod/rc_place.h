@@ -10,6 +10,7 @@
 #pragma once
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cwchar>
@@ -225,6 +226,17 @@ inline HMONITOR MonitorByNumber(int n) {
             reinterpret_cast<LPARAM>(&f));
     }
     return f.found ? f.found : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
+// Whether a window filling the cards' monitor, not maximized, keeps them away as a fullscreen app (a game, a video):
+// `style` is its GWL_STYLE, `state` what SHQueryUserNotificationState answered. Windows calls such a window busy even
+// when it fills the monitor as an ordinary window does, with its title bar and sizing frame still on (an editor such as
+// Unity's restoring a saved size of the whole screen); that one keeps them away only while Direct3D holds the screen
+// (exclusive fullscreen). A game or a video going fullscreen drops both.
+inline bool FullscreenApp(LONG_PTR style, QUERY_USER_NOTIFICATION_STATE state) {
+    if (state == QUNS_RUNNING_D3D_FULL_SCREEN) return true;
+    bool framed = (style & WS_CAPTION) == WS_CAPTION && (style & WS_THICKFRAME);
+    return !framed && (state == QUNS_BUSY || state == QUNS_PRESENTATION_MODE);
 }
 
 }  // namespace rc

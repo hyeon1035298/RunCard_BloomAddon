@@ -727,6 +727,20 @@ bool SameHits(const rc::Laid& a, const rc::Laid& b) {
 
 }  // namespace
 
+// Which window filling the cards' monitor keeps them away (rc::FullscreenApp), with the styles seen on the screen.
+void FullscreenChecks() {
+    const LONG_PTR unity = 0x16CF0000, popup = 0x94000000, captionOnly = 0x14C00000;
+    Check(!rc::FullscreenApp(unity, QUNS_BUSY) && !rc::FullscreenApp(unity, QUNS_PRESENTATION_MODE),
+          "fullscreen: Unity's restored window filling the screen (title bar, sizing frame) does not keep the cards away");
+    Check(rc::FullscreenApp(unity, QUNS_RUNNING_D3D_FULL_SCREEN),
+          "fullscreen: a framed window keeps them away while Direct3D holds the screen");
+    Check(rc::FullscreenApp(popup, QUNS_BUSY) && rc::FullscreenApp(captionOnly, QUNS_BUSY) &&
+              rc::FullscreenApp(popup, QUNS_PRESENTATION_MODE),
+          "fullscreen: a borderless one (a game, a video) keeps them away as before");
+    Check(!rc::FullscreenApp(popup, QUNS_ACCEPTS_NOTIFICATIONS) && !rc::FullscreenApp(popup, QUNS_QUIET_TIME),
+          "fullscreen: not while Windows says no fullscreen app runs");
+}
+
 // Where the cards go clear of what lies along the monitor's edges (rc::Clear): an island at the top edge over the
 // top-right column moves the stack below it, and only a stack that would touch it.
 void PlaceChecks() {
@@ -805,6 +819,7 @@ int wmain(int argc, wchar_t** argv) {
         if (a == L"--accent" && i + 1 < argc) accentDark = accentLight = 0xFF000000u | wcstoul(argv[++i], nullptr, 16);
     }
     PlaceChecks();
+    FullscreenChecks();
     RowChecks();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     Fixtures(ko);
