@@ -4,7 +4,9 @@
 // It shows each state the card has, dark and light, at twice the size, so the picture can be checked against the
 // design it follows; and it checks a few facts about the steps (exit code 1 when one fails).
 //
-//   card-host.exe <out.png> [--ko|--en] [--accent RRGGBB]
+//   card-host.exe <out.png> [--ko|--en] [--accent RRGGBB] [--accent-dark RRGGBB] [--dew]
+//   --accent sets the accent of both themes, --accent-dark after it the dark theme's alone; --dew draws the picture
+//   in 이슬 (the checks are the same either way).
 
 #include "../mod/rc_draw.h"
 #include "../mod/rc_link.h"
@@ -599,7 +601,7 @@ const rc::Ask* AskOf(const Shot& s) { return s.ask ? &*s.ask : nullptr; }
 
 // Rows of shots, each theme a band (dark over light), at twice the size, into a PNG.
 bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, const std::vector<std::vector<Shot>>& rows,
-            bool ko, uint32_t accentDark, uint32_t accentLight, const wchar_t* path) {
+            bool ko, uint32_t accentDark, uint32_t accentLight, bool dew, const wchar_t* path) {
     constexpr float kScale = 2, kGap = 24, kMargin = 28;
     // Each theme a band: measure the band's height from its cards.
     float bandW = 0, bandH = 0;
@@ -633,7 +635,8 @@ bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, c
     dc->BeginDraw();
     for (int theme = 0; theme < 2; theme++) {
         bool light = theme == 1;
-        rc::Palette p = rc::MakePalette(light, light ? accentLight : accentDark);
+        rc::Palette p = dew ? rc::MakeDewPalette(light, light ? accentLight : accentDark, accentLight)
+                            : rc::MakePalette(light, light ? accentLight : accentDark);
         float top = theme * bandH;
         dc->SetTransform(D2D1::Matrix3x2F::Scale(kScale, kScale));
         ComPtr<ID2D1SolidColorBrush> ground;
@@ -805,20 +808,50 @@ void RowChecks() {
     Check(rc::RoomAcross(area, margin) == area.w - 2 * margin, "row: the room across is the width less the margins");
 }
 
+// 이슬 (rc_dew.h, rc_color.h): the filled parts' shade, the words' contrast, and that the default style's palette is
+// what it was (its new names are the old colours).
+void DewChecks() {
+    Check(rc::SelectionShade(0xFFE04E78) == 0xFFCB3967, "dew: rose's filled shade is Bloom's #CB3967");
+    Check(rc::SelectionShade(0xFF2E2E2E) == 0xFF2E2E2E, "dew: an accent dark enough already stays as it is");
+    const std::pair<uint32_t, uint32_t> accents[] = {{0xFFFF7A9E, 0xFFE04E78}, {0xFFB49CFF, 0xFF7B5BDB}, {0xFF72B6FF, 0xFF2F72D6},
+                                                     {0xFF5ED3AE, 0xFF168F6C}, {0xFFFF9B5E, 0xFFD9652A}, {0xFFEDC94F, 0xFFA87C00},
+                                                     {0xFFE4E4E4, 0xFF2E2E2E}};
+    bool reads = true, stands = true, words = true, same = true;
+    for (auto [dark, light] : accents)
+        for (bool isLight : {false, true}) {
+            rc::Palette d = rc::MakeDewPalette(isLight, isLight ? light : dark, light), p = rc::MakePalette(isLight, isLight ? light : dark);
+            reads = reads && rc::Contrast(d.fillInk, d.fill) >= 4.5 && d.picked == d.fill && d.pickedText == d.fillInk;
+            stands = stands && (isLight || rc::Contrast(d.fill, d.surface) >= rc::dew::kSelStandOut);
+            for (uint32_t ink : {d.text, d.dim, d.faint, d.row}) words = words && rc::Contrast(ink, d.surface) >= 4.5;
+            words = words && rc::Contrast(d.text, d.btn) >= 4.5 && rc::Contrast(d.text, d.btnHover) >= 4.5;
+            same = same && !p.dew && p.fill == p.accent && p.fillInk == p.accentInk && p.picked == p.accentSoft &&
+                   p.pickedText == p.text && p.pickedNote == p.dim && p.pickedMark == p.accent && p.pickedTick == p.accentInk;
+        }
+    Check(reads, "dew: off-white words read at 4.5:1 on the filled shade of every accent, both themes");
+    Check(stands, "dew: the filled shade stands out from the dark ground (gray's is lifted)");
+    Check(words, "dew: the card's words read at 4.5:1 on its ground and its controls");
+    Check(same, "dew: the default style's filled and picked colours are the accent's, as before");
+    Check(rc::CardRadius(rc::MakePalette(false, 0xFFFF7A9E)) == rc::kRadius && rc::RowRadius(rc::MakePalette(true, 0xFFE04E78)) == 8,
+          "dew: the default style keeps its corners");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "card-host.exe <out.png> [--ko|--en] [--accent RRGGBB]\n");
+        std::fprintf(stderr, "card-host.exe <out.png> [--ko|--en] [--accent RRGGBB] [--accent-dark RRGGBB] [--dew]\n");
         return 2;
     }
-    bool ko = true;
+    bool ko = true, dew = false;
     uint32_t accentDark = 0xFFE4E4E4, accentLight = 0xFF2E2E2E;  // Bloom's gray, the accent this PC uses
     for (int i = 2; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--en") ko = false;
         if (a == L"--ko") ko = true;
         if (a == L"--accent" && i + 1 < argc) accentDark = accentLight = 0xFF000000u | wcstoul(argv[++i], nullptr, 16);
+        if (a == L"--accent-dark" && i + 1 < argc) accentDark = 0xFF000000u | wcstoul(argv[++i], nullptr, 16);
+        if (a == L"--dew") dew = true;
     }
     PlaceChecks();
+    DewChecks();
     FullscreenChecks();
     RowChecks();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1334,11 +1367,26 @@ int wmain(int argc, wchar_t** argv) {
               "send morph: the box spans the row on both sides of 보내기; the clicks follow the shape's way");
     }
     rows.insert(rows.end(), say.begin(), say.end());
-    if (!Render(d2d.Get(), wic.Get(), painter, rows, ko, accentDark, accentLight, argv[1])) return 4;
+    {
+        // 이슬 changes how a card is drawn, not where anything is: every shot's size and click places are the default's.
+        bool laidSame = true;
+        for (bool light : {false, true})
+            for (auto& row : rows)
+                for (const Shot& s : row) {
+                    uint32_t accent = light ? accentLight : accentDark;
+                    painter.IconPill(s.icon);
+                    rc::Laid a = painter.Run(nullptr, s.card, AskOf(s), s.view, rc::MakePalette(light, accent), s.now, s.ptr, ko, false, MotionOf(s));
+                    rc::Laid b = painter.Run(nullptr, s.card, AskOf(s), s.view, rc::MakeDewPalette(light, accent, accentLight), s.now, s.ptr, ko, false, MotionOf(s));
+                    painter.IconPill(false);
+                    laidSame = laidSame && a.w == b.w && a.h == b.h && SameHits(a, b);
+                }
+        Check(laidSame, "dew: every card is laid out as in the default style (sizes, click places)");
+    }
+    if (!Render(d2d.Get(), wic.Get(), painter, rows, ko, accentDark, accentLight, dew, argv[1])) return 4;
     // The 보내기 strips alone, for a closer look.
     std::wstring strip = argv[1];
     if (strip.size() > 4 && strip.ends_with(L".png")) strip.resize(strip.size() - 4);
     strip += L"-send.png";
-    if (!Render(d2d.Get(), wic.Get(), painter, say, ko, accentDark, accentLight, strip.c_str())) return 5;
+    if (!Render(d2d.Get(), wic.Get(), painter, say, ko, accentDark, accentLight, dew, strip.c_str())) return 5;
     return g_failed ? 1 : 0;
 }

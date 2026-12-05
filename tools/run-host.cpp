@@ -5,13 +5,18 @@
 // on this thread), with the cards on the monitor above the main one (else another, else the main one). It also
 // stands in for Bloom on a pipe of its own (RUN_CARD_PIPE), printing what the cards send and sending requests.
 //
-//   run-host.exe <runtime dll> <mod dll> <data folder> [--root <projects>] [--values <json>] [--t3 <n>] [step ...]
+//   run-host.exe <runtime dll> <mod dll> <data folder> [--root <projects>] [--values <json>] [--t3 <n>]
+//                [--bloom <settings.json>] [step ...]
+//   --bloom <file>: the cards read that file as Bloom's settings.json (its accent, glass and style) instead of
+//   Bloom's own; the `bloom` step writes it
 //   --t3 <n>: the stand-in Bloom answers as for T3 sessions: every session takes words and a stop (`can`), and the
 //   question a session waits on comes with its choices (`question`: two questions, the first with long notes) once
 //   it has been asked for <n> times with none
 // steps:
 //   wait <ms>            pump messages for a while
 //   values <json>        write values.json (as Bloom does); "$log": true and the monitor are added
+//   bloom <json>         write the --bloom file (a whole settings.json, as {"uiStyle":"dew","accent":"rose"})
+//   under <0|1>          이슬's glass window must be there, below the cards' window and owning it (1), or not (0)
 //   point <i>            a pointer over the i-th card's header (posted mouse messages; the real pointer stays)
 //   away                 the pointer leaves the cards
 //   click <i> <dx> <dy>  a click on the i-th card, dx/dy DIPs from its top left (a negative dy: from its bottom)
@@ -134,27 +139,31 @@ bool Unload(DWORD timeoutMs) {
     return WaitFor([] { return IsSet(g_unloaded); }, timeoutMs);
 }
 
-// The cards' window (on the mod's own thread: found by its class), this process's own: an installed copy of the add-on
-// has one of the same class in explorer.
-HWND Cards() {
+// This process's own window of a class (on the mod's own thread: found by its class): an installed copy of the add-on
+// has windows of the same classes in explorer.
+HWND OwnWindow(PCWSTR name) {
     struct Find {
         DWORD pid;
+        PCWSTR name;
         HWND found;
-    } f{GetCurrentProcessId(), nullptr};
+    } f{GetCurrentProcessId(), name, nullptr};
     EnumWindows(
         [](HWND h, LPARAM p) -> BOOL {
             auto* f = reinterpret_cast<Find*>(p);
             DWORD pid = 0;
             wchar_t cls[64];
             GetWindowThreadProcessId(h, &pid);
-            if (pid != f->pid || !GetClassNameW(h, cls, ARRAYSIZE(cls)) || wcscmp(cls, L"RunCardWindow_run-card") != 0)
-                return TRUE;
+            if (pid != f->pid || !GetClassNameW(h, cls, ARRAYSIZE(cls)) || wcscmp(cls, f->name) != 0) return TRUE;
             f->found = h;
             return FALSE;
         },
         reinterpret_cast<LPARAM>(&f));
     return f.found;
 }
+
+// The cards' window, and the one under it that holds their glass in 이슬 (none in the default style).
+HWND Cards() { return OwnWindow(L"RunCardWindow_run-card"); }
+HWND Under() { return OwnWindow(L"RunCardUnder_run-card"); }
 
 // Pixels per card DIP: the monitor's scale and card.size.
 float Scale() {
@@ -357,6 +366,8 @@ LRESULT CALLBACK BandsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 // What a shot puts behind the cards.
 enum class Behind { Grey, Bands, White, Black };
 
+void Redraw();  // (below, with the settings)
+
 // A plain window right under the cards while they are captured, so nothing behind them gets into the picture: grey,
 // white or black, or the coloured bands.
 HWND Backdrop(const RECT& box, Behind behind = Behind::Grey) {
@@ -387,9 +398,11 @@ HWND Backdrop(const RECT& box, Behind behind = Behind::Grey) {
                              box.left, box.top, box.right - box.left, box.bottom - box.top, nullptr, nullptr,
                              GetModuleHandleW(nullptr), nullptr);
     if (!w) return nullptr;
-    SetWindowPos(w, Cards(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    // DWM takes the glass's backdrop anew only when the cards' window shows a new frame (the clock's, once a
-    // second): wait for one.
+    HWND lowest = Under() ? Under() : Cards();
+    SetWindowPos(w, lowest, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // DWM takes the glass's backdrop anew only when the cards' window shows a new frame: the cards are drawn again
+    // (a card at rest shows no frame by itself; a working one's clock gives one a second), then a wait for it.
+    Redraw();
     Pump(1200);
     return w;
 }
@@ -400,6 +413,9 @@ bool Shot(const std::wstring& path, Behind behind = Behind::Grey) {
     RECT box{}, w{};
     GetWindowRect(p, &w);
     if (GetWindowRgnBox(p, &box) == ERROR || IsRectEmpty(&box)) box = {0, 0, 400, 300};
+    // In 이슬 the picture reaches as far as the cards' shadows do (the glass's window is cut to that).
+    RECT shade{};
+    if (Under() && GetWindowRgnBox(Under(), &shade) != ERROR && !IsRectEmpty(&shade)) UnionRect(&box, &box, &shade);
     OffsetRect(&box, w.left, w.top);
     InflateRect(&box, 24, 24);
     MONITORINFO mi{};
@@ -506,10 +522,15 @@ void Clear(int ms, int tolMs) {
 }
 
 std::string g_values;
+std::wstring g_bloom;  // --bloom: the file the cards read as Bloom's settings.json
+
+std::string g_more;  // what the last `values` step added
+int g_redraws = 0;   // a value of no meaning that Redraw changes, so the file differs and the cards read it
 
 void Values(const std::string& more) {
+    g_more = more;
     std::string v = "\"$log\": true, \"card.monitor\": \"" + (g_display ? "display" + std::to_string(g_display) : std::string("primary")) +
-                    "\"";
+                    "\", \"$redraw\": " + std::to_string(g_redraws);
     if (!g_values.empty()) v += ", " + g_values;
     if (!more.empty()) v += ", " + more;
     size_t at = v.find("\"card.size\"");
@@ -518,6 +539,12 @@ void Values(const std::string& more) {
         g_size = digit == std::string::npos ? 100 : std::clamp(atoi(v.c_str() + digit), 80, 150);
     }
     WriteText(g_data + L"\\" + addon::kValuesFile, "{" + v + "}");
+}
+
+// The settings written again, the same but for a counter: the cards read them and draw every card anew.
+void Redraw() {
+    g_redraws++;
+    Values(g_more);
 }
 
 std::string Narrow(const std::wstring& w) {
@@ -546,6 +573,10 @@ int wmain(int argc, wchar_t** argv) {
         if (k == L"--root") SetEnvironmentVariableW(L"RUN_CARD_ROOT", argv[i + 1]);
         else if (k == L"--values") g_values = Narrow(argv[i + 1]);
         else if (k == L"--t3") g_t3 = _wtoi(argv[i + 1]);
+        else if (k == L"--bloom") {
+            g_bloom = argv[i + 1];
+            SetEnvironmentVariableW(L"RUN_CARD_BLOOM", g_bloom.c_str());
+        }
     }
     SetEnvironmentVariableW(L"RUN_CARD_TEST", L"1");
     std::wstring pipe = L"RunCardTest." + std::to_wstring(GetCurrentProcessId());
@@ -614,6 +645,29 @@ int wmain(int argc, wchar_t** argv) {
         auto arg = [&](int k) { return i + k < argc ? std::wstring(argv[i + k]) : std::wstring(); };
         if (s == L"wait") Pump(_wtoi(arg(1).c_str())), i++;
         else if (s == L"values") Values(Narrow(arg(1))), i++, Pump(500);
+        else if (s == L"under") {
+            bool want = arg(1) == L"1";
+            HWND under = Under();
+            if (!want) {
+                Check(!under && !GetWindow(Cards(), GW_OWNER), "no glass window; the cards' window is on its own");
+            } else {
+                bool below = false;
+                for (HWND w = Cards(); w && !below; w = GetWindow(w, GW_HWNDNEXT)) below = w == under;
+                RECT a{}, b{};
+                GetWindowRect(Cards(), &a);
+                GetWindowRect(under, &b);
+                Check(under && below && GetWindow(Cards(), GW_OWNER) == under && EqualRect(&a, &b) && IsWindowVisible(under),
+                      "the glass window is under the cards' window, as large, and owns it");
+                Check((GetWindowLongPtrW(under, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED),
+                      "the glass window lets clicks through");
+            }
+            i++;
+        } else if (s == L"bloom") {
+            // The cards look at the file's time at their tick (a second while there are cards).
+            Check(!g_bloom.empty() && WriteText(g_bloom, Narrow(arg(1))), "Bloom's settings written");
+            Pump(1600);
+            i++;
+        }
         else if (s == L"point") {
             RECT r;
             if (CardBox(_wtoi(arg(1).c_str()), r)) PostMouse(WM_MOUSEMOVE, 0, {r.left + 60, r.top + int(19 * Scale())});
@@ -748,6 +802,7 @@ int wmain(int argc, wchar_t** argv) {
     IslandGone();
     Check(Unload(10000), "unloaded");
     Check(Cards() == nullptr, "the cards' window is gone");
+    Check(Under() == nullptr, "no glass window is left");
     Check(GetModuleHandleW(mod.c_str()) == nullptr, "mod DLL unmapped");
     Check(WaitFor([] { return StateIs("stopped"); }, 3000), "runtime-state stopped");
     printf("%d failure(s)\n", g_failures);

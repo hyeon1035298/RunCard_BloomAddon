@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include "rc_color.h"
+#include "rc_dew.h"
 #include "rc_model.h"
 #include "si/si_draw.h"
 
@@ -33,20 +35,17 @@ using Microsoft::WRL::ComPtr;
 
 struct Palette {
     bool light = false;
+    bool dew = false;  // 이슬 (rc_dew.h): the body, the corners and the controls' edges are drawn its way
     uint32_t surface, line, text, dim, faint, row, accent, accentInk, accentSoft, ok, danger, track, btn, btnHover,
         btnEdge, well, hover, mark;
     uint32_t shine;  // a working headline's resting tone, under the light swept over it
+    // A filled control (a primary button, the lit send button) and the words on it; a picked choice's row, its words,
+    // its note, its ring or box and the tick in a filled box.
+    uint32_t fill, fillInk, picked, pickedText, pickedNote, pickedMark, pickedTick;
+    // 이슬 alone: the rim inside the body, the light along a raised control's top, a filled part's top light and
+    // bottom shade.
+    uint32_t rimTop, rimMid, rimBottom, ctlTop, selTop, selBottom;
 };
-
-inline double Luminance(uint32_t c) {
-    auto lin = [](double v) { return v <= 0.03928 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
-    return 0.2126 * lin(BYTE(c >> 16) / 255.0) + 0.7152 * lin(BYTE(c >> 8) / 255.0) + 0.0722 * lin(BYTE(c) / 255.0);
-}
-
-inline double Contrast(uint32_t a, uint32_t b) {
-    double x = Luminance(a), y = Luminance(b);
-    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
-}
 
 // Bloom Palette.cs: Popup, PopupLine, Text, TextDim, TextFaint, TileFg, Track, Btn, BtnHover, BtnEdge, Well, Hover,
 // Ok, Danger; AccentInk as Bloom picks it (its own ink when that reads on the accent, else the other).
@@ -78,6 +77,30 @@ inline Palette MakePalette(bool light, uint32_t accent, int glass = -1) {
         uint32_t alpha = uint32_t(std::lround(2.55 * (100 - std::clamp(glass, 0, 100))));
         p.surface = (light ? 0x00F4F4F5u : 0x0018181Bu) | alpha << 24;
     }
+    p.fill = p.accent, p.fillInk = p.accentInk;
+    p.picked = p.accentSoft, p.pickedText = p.text, p.pickedNote = p.dim, p.pickedMark = p.accent, p.pickedTick = p.accentInk;
+    return p;
+}
+
+// The palette in 이슬 (rc_dew.h). `accent` is the theme's as above (the marks, the bar, the dots keep it); the filled
+// parts take the shade of `accentLight`, the accent's light-theme colour, in both themes, as Bloom's selected rows do
+// (rc::SelectionShade), under off-white words. `glass` as above; `frosted`: the glass has its luminosity layer, so the
+// body is the frost's own tint, else (the plain backdrop) the ground see-through by `glass`.
+inline Palette MakeDewPalette(bool light, uint32_t accent, uint32_t accentLight, int glass = -1, bool frosted = true) {
+    const dew::Look& k = dew::For(light);
+    Palette p = MakePalette(light, accent);
+    p.dew = true;
+    p.surface = glass < 0 ? k.ground
+                : frosted ? k.tint
+                          : (k.ground & 0x00FFFFFF) | uint32_t(std::lround(2.55 * (100 - std::clamp(glass, 0, 100)))) << 24;
+    p.dim = k.dim, p.faint = k.faint, p.shine = k.faint;
+    p.btn = k.ctl, p.btnHover = k.ctlHover, p.ctlTop = k.ctlTop;
+    p.btnEdge = k.faint & 0x00FFFFFF;  // no outline at rest: the box to type in gets one as it takes the keys
+    p.rimTop = k.rimTop, p.rimMid = k.rimMid, p.rimBottom = k.rimBottom;
+    p.selTop = k.selTop, p.selBottom = k.selBottom;
+    p.fill = light ? SelectionShade(accentLight) : SelectionShade(accentLight, k.ground, dew::kSelStandOut);
+    p.fillInk = kOffWhite;
+    p.picked = p.fill, p.pickedText = p.pickedNote = p.pickedMark = kOffWhite, p.pickedTick = p.fill;
     return p;
 }
 
@@ -86,6 +109,9 @@ inline Palette MakePalette(bool light, uint32_t accent, int glass = -1) {
 constexpr float kCardW = 340;
 constexpr float kPad = 14;
 constexpr float kRadius = 12;  // Bloom's popup surfaces
+// An open card's corner in the palette's style, and a row's or a block's inside it.
+inline float CardRadius(const Palette& p) { return p.dew ? dew::kCard : kRadius; }
+inline float RowRadius(const Palette& p) { return p.dew ? dew::kRow : 8; }
 constexpr float kPillH = 38;
 constexpr float kPillMinW = 196;
 // A pill of a row (card.arrange = row) with pill.width = same: shorter than a card, so folding a card narrows the row.
@@ -374,7 +400,7 @@ public:
         L.title = {textX, cy - 10, clockX - 10, cy + 10};
         L.titleText = headline;
         if (dc_) {
-            Body(L.w, view == View::Pill ? kPillH : bodyH, view == View::Pill ? kPillH / 2 : kRadius);
+            Body(L.w, view == View::Pill ? kPillH : bodyH, view == View::Pill ? kPillH / 2 : CardRadius(p));
             // The mark pointed at is the card's close button (an X), on the pill too.
             if (ptr_.hover == Act::Close) CloseMark(L.markAt);
             else Mark(L.markAt, phase, c, ring, m);
@@ -683,11 +709,62 @@ private:
 
     // The body: the surface and its hairline edge.
     void Body(float w, float h, float radius) {
+        if (p_->dew) return DewBody(w, h, radius);
         D2D1_ROUNDED_RECT rr{{0.5f, 0.5f, w - 0.5f, h - 0.5f}, radius - 0.5f, radius - 0.5f};
         Color(p_->surface);
         dc_->FillRoundedRectangle(rr, brush_.Get());
         Color(p_->line);
         dc_->DrawRoundedRectangle(rr, brush_.Get(), 1);
+    }
+
+    // 이슬's body: the frost to the card's very edge and a rim inside it, bright along the top and fading down. The
+    // dark line outside and the shadows are the window's (they lie past the picture).
+    void DewBody(float w, float h, float radius) {
+        Fill({0, 0, w, h}, radius, p_->surface);
+        const D2D1_GRADIENT_STOP stops[] = {{0, si::draw_impl::Color(p_->rimTop, alpha_)},
+                                            {dew::kRimMidAt, si::draw_impl::Color(p_->rimMid, alpha_)},
+                                            {1, si::draw_impl::Color(p_->rimBottom, alpha_)}};
+        ComPtr<ID2D1GradientStopCollection> ramp;
+        ComPtr<ID2D1LinearGradientBrush> rim;
+        if (FAILED(dc_->CreateGradientStopCollection(stops, 3, &ramp)) ||
+            FAILED(dc_->CreateLinearGradientBrush({{0, 0}, {0, h}}, ramp.Get(), &rim)))
+            return;
+        dc_->DrawRoundedRectangle({{0.5f, 0.5f, w - 0.5f, h - 0.5f}, radius - 0.5f, radius - 0.5f}, rim.Get(), 1);
+    }
+
+    // A raised control's edge (a button, the box to type in): a hairline round it. 이슬 has no outline: a light along
+    // its top, and `argb` round it only as far as it is opaque (the box that has the keys).
+    void ControlEdge(D2D1_RECT_F r, float radius, uint32_t argb) {
+        if (p_->dew) {
+            Sliver(r, radius, 1, p_->ctlTop);
+            if (!(argb >> 24)) return;
+        }
+        Color(argb);
+        dc_->DrawRoundedRectangle({{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f}, radius - 0.5f, radius - 0.5f},
+                                  brush_.Get(), 1);
+    }
+
+    // 이슬's filled part (a primary button, a picked choice): a light along its top and a shade along its bottom.
+    void FilledEdge(D2D1_RECT_F r, float radius) {
+        if (!p_->dew) return;
+        Sliver(r, radius, 1, p_->selTop);
+        Sliver(r, radius, -1, p_->selBottom);
+    }
+
+    // The sliver of the rounded `r` that the same shape `dy` lower leaves uncovered: a line one DIP thick along its
+    // top edge (`dy` 1) or its bottom edge (-1), following the corners.
+    void Sliver(D2D1_RECT_F r, float radius, float dy, uint32_t argb) {
+        ComPtr<ID2D1RoundedRectangleGeometry> shape, moved;
+        ComPtr<ID2D1PathGeometry> sliver;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(d2d_->CreateRoundedRectangleGeometry({r, radius, radius}, &shape)) ||
+            FAILED(d2d_->CreateRoundedRectangleGeometry({{r.left, r.top + dy, r.right, r.bottom + dy}, radius, radius}, &moved)) ||
+            FAILED(d2d_->CreatePathGeometry(&sliver)) || FAILED(sliver->Open(&sink)))
+            return;
+        HRESULT hr = shape->CombineWithGeometry(moved.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
+        if (FAILED(sink->Close()) || FAILED(hr)) return;
+        Color(argb);
+        dc_->FillGeometry(sliver.Get(), brush_.Get());
     }
 
     // The format for the words (kept: formats_). Plain: one line, centred in its height; Wrap: lines wrapped from the
@@ -855,7 +932,7 @@ private:
             float k = std::clamp(m.dot, 0.0f, 1.0f), s = std::max(0.0f, Pop(k));
             D2D1_POINT_2F d{at.x + 7.5f, at.y - 7.5f};
             Faded(std::min(1.0f, 3 * k), 0, 0, [&] {
-                Color(p.light ? 0xFFFAFAFA : 0xFF27272A);
+                Color(p.dew ? dew::For(p.light).ground : p.light ? 0xFFFAFAFA : 0xFF27272A);
                 dc_->FillEllipse({d, 4.6f * s, 4.6f * s}, brush_.Get());
                 Color(p.accent);
                 dc_->FillEllipse({d, 3.2f * s, 3.2f * s}, brush_.Get());
@@ -1074,9 +1151,10 @@ private:
     void SendButton(D2D1_RECT_F send, bool lit) {
         const Palette& p = *p_;
         float go = send.right - send.left;
-        Fill(send, go / 2, lit ? p.accent : p.track);
+        Fill(send, go / 2, lit ? p.fill : p.track);
+        if (lit) FilledEdge(send, go / 2);
         if (lit && ptr_.hover == Act::Say) Fill(send, go / 2, p.light ? 0x1AFFFFFF : 0x1A000000);
-        Glyph(kSendGlyph, send.left + (go - 12) / 2, send.top + (go - 12) / 2, 12, 12, lit ? p.accentInk : p.faint, 10);
+        Glyph(kSendGlyph, send.left + (go - 12) / 2, send.top + (go - 12) / 2, 12, 12, lit ? p.fillInk : p.faint, 10);
     }
 
     // The row to type in: a box the width of the row, the window's edit box over its words (the words drawn here
@@ -1094,9 +1172,7 @@ private:
         if (lit) L.hits.push_back({send, Act::Say});
         if (!dc_) return;
         Fill(r, kBtnH / 2, p.btn);
-        Color(FieldEdge(c));
-        dc_->DrawRoundedRectangle({{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f}, kBtnH / 2 - 0.5f, kBtnH / 2 - 0.5f},
-                                  brush_.Get(), 1);
+        ControlEdge(r, kBtnH / 2, FieldEdge(c));
         SendButton(send, lit);
         if (c.focused) return;  // the edit box shows the words
         std::wstring words = c.draft;
@@ -1121,7 +1197,7 @@ private:
         int n = std::clamp(Lines(a.body, RequestW(w), kRequestSize, DWRITE_FONT_WEIGHT_NORMAL, mono_), 1, kRequestLines);
         float h = 10 + n * kRequestLineH + 8;
         if (dc_) {
-            Fill({kPad - 2, y, w - kPad + 2, y + h}, 8, p.well);
+            Fill({kPad - 2, y, w - kPad + 2, y + h}, RowRadius(p), p.well);
             Wrapped(a.body, kPad + 6, y + 9, RequestW(w), kRequestSize, DWRITE_FONT_WEIGHT_NORMAL, n, kRequestLineH, p.row,
                     mono_);
         }
@@ -1209,24 +1285,26 @@ private:
                 L.hits.push_back({r, Act::Pick, int(qi), int(ci)});
                 if (dc_) {
                     bool hot = ptr_.hover == Act::Pick && ptr_.q == int(qi) && ptr_.choice == int(ci);
-                    if (on) Fill(r, 8, p.accentSoft);
-                    else if (hot) Fill(r, 8, p.hover);
+                    if (on) Fill(r, RowRadius(p), p.picked);
+                    else if (hot) Fill(r, RowRadius(p), p.hover);
+                    if (on) FilledEdge(r, RowRadius(p));
                     D2D1_POINT_2F mc{kPad + 6, y + 13};
-                    Color(on ? p.accent : p.faint);
+                    Color(on ? p.pickedMark : p.faint);
                     if (q.multi) {
                         D2D1_ROUNDED_RECT box{{mc.x - 6, mc.y - 6, mc.x + 6, mc.y + 6}, 3, 3};
                         if (on) dc_->FillRoundedRectangle(box, brush_.Get());
                         else dc_->DrawRoundedRectangle(box, brush_.Get(), 1.3f);
-                        if (on) Glyph(L'\xE73E', mc.x - 6, mc.y - 6, 12, 12, p.accentInk, 9);
+                        if (on) Glyph(L'\xE73E', mc.x - 6, mc.y - 6, 12, 12, p.pickedTick, 9);
                     } else {
                         dc_->DrawEllipse({mc, 6, 6}, brush_.Get(), 1.3f);
                         if (on) dc_->FillEllipse({mc, 3.2f, 3.2f}, brush_.Get());
                     }
-                    Wrapped(ch.label, kPad + 20, y + 4, tw - 20, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, cap.label, 18, p.text);
+                    Wrapped(ch.label, kPad + 20, y + 4, tw - 20, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, cap.label, 18,
+                            on ? p.pickedText : p.text);
                     // A picked choice's note a step stronger: the faint tone falls under 4.5:1 on the accent's tint.
                     if (about)
                         Wrapped(ch.description, kPad + 20, y + 4 + labelH - 1, tw - 20, 11, DWRITE_FONT_WEIGHT_NORMAL,
-                                cap.about, 15, on ? p.dim : p.faint);
+                                cap.about, 15, on ? p.pickedNote : p.faint);
                 }
                 y += rh + 2;
             }
@@ -1254,16 +1332,12 @@ private:
         if (enabled) L.hits.push_back({r, act});
         if (dc_) Shrunk(r, [&] {
             bool hot = enabled && ptr_.hover == act;
-            uint32_t fill = primary ? (enabled ? p.accent : p.track) : hot ? p.btnHover : p.btn;
-            uint32_t ink = primary ? (enabled ? p.accentInk : p.faint) : enabled ? p.text : p.faint;
+            uint32_t fill = primary ? (enabled ? p.fill : p.track) : hot ? p.btnHover : p.btn;
+            uint32_t ink = primary ? (enabled ? p.fillInk : p.faint) : enabled ? p.text : p.faint;
             Fill(r, kBtnH / 2, fill);
+            if (primary && enabled) FilledEdge(r, kBtnH / 2);
             if (primary && hot) Fill(r, kBtnH / 2, p.light ? 0x1AFFFFFF : 0x1A000000);
-            if (!primary) {
-                Color(p.btnEdge);
-                dc_->DrawRoundedRectangle({{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f}, kBtnH / 2 - 0.5f,
-                                           kBtnH / 2 - 0.5f},
-                                          brush_.Get(), 1);
-            }
+            if (!primary) ControlEdge(r, kBtnH / 2, p.btnEdge);
             Glyph(glyph, x + 11, y + 7, 14, 14, ink, 11.5f);
             Text(label, x + 11 + 14 + 6, y + 5, w - 31, 18, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, ink);
         });
@@ -1346,9 +1420,7 @@ private:
         // The shape: the button's rect, fill and edge to the box's.
         D2D1_RECT_F r{lerp(from.left, to.left), y, lerp(from.right, to.right), y + kBtnH};
         Fill(r, kBtnH / 2, Mix(ptr_.hover == Act::Reply ? p.btnHover : p.btn, p.btn, g));
-        Color(Mix(p.btnEdge, FieldEdge(box), g));
-        dc_->DrawRoundedRectangle({{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f}, kBtnH / 2 - 0.5f, kBtnH / 2 - 0.5f},
-                                  brush_.Get(), 1);
+        ControlEdge(r, kBtnH / 2, Mix(p.btnEdge, FieldEdge(box), g));
         float word = fades.word;
         if (word > 0.002f)
             Faded(word, 0, 0, [&] {

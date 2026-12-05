@@ -2,7 +2,7 @@
 // @id              run-card
 // @name            Task Cards
 // @description     A live card for each running Claude Code session: what it does now, its steps, and its questions to answer
-// @version         0.1.5
+// @version         0.2.0
 // @author          Hyeon
 // @include         explorer.exe
 // @architecture    x86-64
@@ -432,9 +432,11 @@ std::optional<AccentPair> BloomAccent(const std::wstring& key, const std::wstrin
     return std::nullopt;
 }
 
-// Looked at every tick: the folder is looked up once (again only while it could not be).
+// Looked at every tick: the folder is looked up once (again only while it could not be). The test program gives a
+// file of its own (RUN_CARD_BLOOM), so a test never reads Bloom's.
 const std::wstring& BloomSettingsPath() {
     static std::wstring path;
+    if (path.empty() && TestMode()) path = Env(L"RUN_CARD_BLOOM");
     if (path.empty()) {
         std::wstring roaming = KnownFolder(FOLDERID_RoamingAppData);
         if (!roaming.empty()) path = roaming + L"\\Bloom\\settings.json";
@@ -442,12 +444,14 @@ const std::wstring& BloomSettingsPath() {
     return path;
 }
 
-// What the cards take from Bloom's settings.json: its accent, and its glass (유리 효과 "transparency": "system" or
-// "off"; 유리 투명도 "glassTransparency", 15-75, default 30).
+// What the cards take from Bloom's settings.json: its accent, its glass (유리 효과 "transparency": "system" or
+// "off"; 유리 투명도 "glassTransparency", 15-75, default 30) and its style ("uiStyle": "dew" is 이슬; anything else,
+// or no key as an older Bloom writes none, the default).
 struct BloomPrefs {
     AccentPair accent{0xFFFF7A9E, 0xFFE04E78};
     bool transparency = true;
     int glassTransparency = 30;
+    bool dew = false;
 };
 
 BloomPrefs ReadBloom() {
@@ -464,6 +468,7 @@ BloomPrefs ReadBloom() {
     b.transparency = str(L"transparency", L"system") != L"off";
     if (o.HasKey(L"glassTransparency") && o.GetNamedValue(L"glassTransparency").ValueType() == wdj::JsonValueType::Number)
         b.glassTransparency = int(std::lround(o.GetNamedNumber(L"glassTransparency")));
+    b.dew = str(L"uiStyle", L"default") == L"dew";
     return b;
 }
 
@@ -660,6 +665,7 @@ void RaiseSession(DWORD pid) {
 // ============================================================================
 
 constexpr PCWSTR kClass = L"RunCardWindow_" WH_MOD_ID;
+constexpr PCWSTR kUnderClass = L"RunCardUnder_" WH_MOD_ID;  // 이슬's glass, under the cards' window
 constexpr UINT kSnapshotMsg = WM_APP + 1;  // wParam: the folder's index, lParam: a boxed snapshot
 constexpr UINT kSettingsMsg = WM_APP + 2;
 constexpr UINT kLinkMsg = WM_APP + 3;      // rc::Link's messages
@@ -745,6 +751,7 @@ private:
         wuc::CompositionEllipseGeometry ringGeom{nullptr};
         wuc::CompositionColorBrush ringBrush{nullptr};
         wuc::SpriteVisual glass{nullptr};  // the blur behind the card (Bloom's glass), under its picture
+        std::unique_ptr<rc::glass::Chrome::Piece> dew;  // ... in 이슬: its shadows, glass and outer line (chrome_)
         bool spinning = false;
         double stopAt = 0;  // Stop was pressed then: the button waits a while (a second Esc opens Claude Code's rewind)
         // Its changes (rc::Motion): when each began (Tick) and the card (and Bloom's request) it began from.
@@ -877,9 +884,15 @@ private:
     wuc::ImplicitAnimationCollection moves_{nullptr};
     wuc::CompositionBackdropBrush backdrop_{nullptr};  // what is behind the window, blurred (every glass shares it)
     wuc::CompositionEffectBrush frost_{nullptr};       // backdrop_ with the theme's luminosity layer (rc_glass.h)
-    bool frostLight_ = false;                          // the theme frost_ was made for
-    float frostAmount_ = -1;                           // ... and its luminosity layer's amount (rc::glass::Amount)
+    rc::glass::Frost frostFor_;                        // what frost_ was made with (the theme, the see-through, the style)
     bool plainGlass_ = false;                          // the effect failed: the glass is backdrop_ alone
+    // 이슬 (Bloom's style, rc_dew.h): what lies past a card's picture (its shadows, its glass, its dark outer line) is
+    // drawn in a window of its own under the cards', as large, that lets every click through. Both are there only
+    // while 이슬 is the style; the default style has neither.
+    HWND under_ = nullptr;
+    wucd::DesktopWindowTarget underTarget_{nullptr};
+    std::unique_ptr<rc::glass::Chrome> chrome_;
+    bool dewFailed_ = false;  // it could not be made: 이슬's cards keep their glass in their own window, with no shadow
 
     // ---- helpers ----
     void ReadLook(bool force);
@@ -887,8 +900,13 @@ private:
     void CatchUp();
     void Pace();
     void EdgeTimer(bool on);
-    void Frost(bool light, float amount);
+    void Frost(const rc::glass::Frost& frost);
     wuc::CompositionBrush GlassBrush() const;
+    bool EnterDew();
+    void LeaveDew();
+    void DewPiece(Slot& s);
+    void PlaceUnder();
+    rc::Box Covered(const Slot& s, bool moving) const;
     void StartReaders();
     void StopReaders();
     void ReadStatus();
@@ -1075,6 +1093,7 @@ void App::Stop() {
     while (hwnd_ && PeekMessageW(&msg, hwnd_, kLinkMsg, kLinkMsg, PM_REMOVE))
         delete reinterpret_cast<std::string*>(msg.lParam);
     step(L"cards", [&] { slots_.clear(); });
+    step(L"dew", [&] { LeaveDew(); });
     step(L"composition", [&] {
         rootVisual_ = nullptr;
         moves_ = nullptr;
@@ -1099,6 +1118,7 @@ void App::Stop() {
     editFont_ = nullptr;
     editBrush_ = nullptr;
     UnregisterClassW(kClass, ModuleInstance());
+    UnregisterClassW(kUnderClass, ModuleInstance());
     if (frameTimer_) CloseHandle(frameTimer_);
     frameTimer_ = nullptr;
     step(L"queue", [&] {
@@ -1120,31 +1140,41 @@ void App::ReadLook(bool force) {
     bool light = cfg_.theme == ThemeChoice::Light || (cfg_.theme == ThemeChoice::System && SystemLight());
     // Glass as Bloom's own windows are (Theme.Acrylic): 유리 효과 on, Windows' transparency on, Windows 11 22H2 on.
     bool glass = backdrop_ && b.transparency && SystemTransparency() && WindowsBuild() >= 22621;
-    if (glass) Frost(light, rc::glass::Amount(b.glassTransparency));
+    if (glass) Frost(rc::glass::FrostFor(light, b.glassTransparency, b.dew));
     // Without the luminosity layer only a thin see-through keeps the text on any window behind.
     int see = !glass ? -1 : plainGlass_ ? std::min(b.glassTransparency, 13) : b.glassTransparency;
-    rc::Palette p = rc::MakePalette(light, light ? b.accent.light : b.accent.dark, see);
+    uint32_t accent = light ? b.accent.light : b.accent.dark;
+    rc::Palette p = b.dew ? rc::MakeDewPalette(light, accent, b.accent.light, see, !plainGlass_) : rc::MakePalette(light, accent, see);
     if (!force && glass == glass_ && memcmp(&p, &look_, sizeof(p)) == 0) return;
+    bool restyled = p.dew != look_.dew;
     look_ = p;
     glass_ = glass;
     lookId_++;
+    if (p.dew && !chrome_ && !dewFailed_) EnterDew();
+    else if (!p.dew && chrome_) LeaveDew();
+    // In 이슬 the glass is under the cards' window (chrome_), not in it.
     auto brush = GlassBrush();
     for (auto& s : slots_)
         if (s->glass) {
             s->glass.Brush(brush);
-            s->glass.IsVisible(glass_);
+            s->glass.IsVisible(glass_ && !chrome_);
         }
+    if (chrome_) chrome_->Paint(rc::dew::For(light), glass_ ? brush : nullptr);
+    if (restyled) {
+        // A card's corner is the style's: every clip is set again at the next layout, the region now.
+        for (auto& s : slots_) s->clipTo = {};
+        if (hwnd_) SetRegion(false);
+    }
 }
 
-// The glass brush for the theme and the see-through, made again only when either changes. If composition can't run
-// the effect, the glass stays the plain backdrop from then on.
-void App::Frost(bool light, float amount) {
-    if (plainGlass_ || (frost_ && frostLight_ == light && frostAmount_ == amount)) return;
+// The glass brush for the theme, the see-through and the style, made again only when one of them changes. If
+// composition can't run the effect, the glass stays the plain backdrop from then on.
+void App::Frost(const rc::glass::Frost& frost) {
+    if (plainGlass_ || (frost_ && frostFor_ == frost)) return;
     try {
         if (TestMode() && Env(L"RUN_CARD_GLASS") == L"plain") winrt::throw_hresult(E_NOTIMPL);
-        frost_ = rc::glass::Make(comp_, backdrop_, light, amount);
-        frostLight_ = light;
-        frostAmount_ = amount;
+        frost_ = rc::glass::Make(comp_, backdrop_, frost);
+        frostFor_ = frost;
     } catch (...) {
         frost_ = nullptr;
         plainGlass_ = true;
@@ -1155,6 +1185,84 @@ void App::Frost(bool light, float amount) {
 wuc::CompositionBrush App::GlassBrush() const {
     if (frost_) return frost_;
     return backdrop_;
+}
+
+// 이슬 begins: the window under the cards', its glass (rc::glass::Chrome), and a part of it for every card there is.
+// The cards' window becomes that window's owned window, so Windows keeps it above the glass whatever else moves.
+// False when it can't be made (logged, and not tried again): the cards are 이슬's all the same, without what lies
+// past their picture.
+bool App::EnterDew() {
+    try {
+        if (TestMode() && Env(L"RUN_CARD_DEW") == L"plain") winrt::throw_hresult(E_NOTIMPL);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = ModuleInstance();
+        wc.lpszClassName = kUnderClass;
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) winrt::throw_last_error();
+        DWORD ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        under_ = CreateWindowExW(ex, kUnderClass, L"", WS_POPUP | WS_DISABLED, 0, 0, 1, 1, nullptr, nullptr, ModuleInstance(), nullptr);
+        if (!under_ || !SetLayeredWindowAttributes(under_, 0, 255, LWA_ALPHA)) winrt::throw_last_error();
+        BOOL on = TRUE;
+        DwmSetWindowAttribute(under_, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof(on));
+        DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(under_, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+        DwmSetWindowAttribute(under_, 17 /* DWMWA_USE_HOSTBACKDROPBRUSH */, &on, sizeof(on));
+        check_hresult(comp_.as<interop::ICompositorDesktopInterop>()->CreateDesktopWindowTarget(under_, TRUE,
+                                                                                             winrt::put_abi(underTarget_)));
+        chrome_ = std::make_unique<rc::glass::Chrome>(comp_);
+        underTarget_.Root(chrome_->Root());
+        for (auto& s : slots_)
+            if (s->root) s->dew = chrome_->Add(s->root, s->clip, scale_);
+        // The cards' window above the glass, by Windows' own rule for an owned window.
+        SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(under_));
+        PlaceUnder();
+        return true;
+    } catch (...) {
+        Wh_Log(L"no dew glass (0x%08X): the cards keep their own glass, with no shadow", unsigned(winrt::to_hresult()));
+        LeaveDew();
+        dewFailed_ = true;
+        return false;
+    }
+}
+
+// 이슬 ends (the default style again, or the mod stops): the cards' window on its own as before, the glass and its
+// window gone.
+void App::LeaveDew() {
+    for (auto& s : slots_) s->dew.reset();
+    chrome_.reset();
+    if (underTarget_) underTarget_.Root(nullptr);
+    underTarget_ = nullptr;
+    if (!under_) return;
+    // An owner takes its owned windows with it: the cards' window is let go first.
+    if (hwnd_) SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, 0);
+    DestroyWindow(under_);
+    under_ = nullptr;
+}
+
+// A card's part of 이슬's glass, made (again). If it can't be, 이슬's glass ends for every card (as EnterDew failing)
+// and the cards' own glass shows again.
+void App::DewPiece(Slot& s) {
+    if (!chrome_ || !s.root) return;
+    try {
+        s.dew = chrome_->Add(s.root, s.clip, scale_);
+    } catch (...) {
+        Wh_Log(L"no dew glass for a card (0x%08X): the cards keep their own glass", unsigned(winrt::to_hresult()));
+        LeaveDew();
+        dewFailed_ = true;
+        if (s.glass) s.glass.IsVisible(glass_);  // (a card being made is not among them yet)
+        for (auto& k : slots_)
+            if (k->glass) k->glass.IsVisible(glass_);
+    }
+}
+
+// The glass's window where the cards' window is, right under it, shown as it is.
+void App::PlaceUnder() {
+    if (!under_) return;
+    RECT r{};
+    GetWindowRect(hwnd_, &r);
+    SetWindowPos(under_, hwnd_, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOACTIVATE | (hidden_ ? SWP_HIDEWINDOW : SWP_SHOWWINDOW));
 }
 
 // ---- Claude Code's folders ----------------------------------------------------------------------------------
@@ -1244,10 +1352,12 @@ void App::Place() {
     if (monitor_ != was || rescaled || !EqualRect(&work_, &workWas)) edges_.clear();
     room_ = area_;
     SetWindowPos(hwnd_, HWND_TOPMOST, work_.left, work_.top, w, h, SWP_NOACTIVATE);
+    PlaceUnder();
     if (rescaled)
         for (auto& s : slots_) {
             s->key.clear();
             s->clipTo = {};  // the clip is in pixels: set again at the next layout
+            DewPiece(*s);    // ... and so are its lines and shadows in 이슬
         }
 }
 
@@ -1580,13 +1690,13 @@ void App::Layout() {
                     s.animating = true;
                 }
                 Draw(s, rc::View::Card, &sizes[i], now);
-                if (s.placed) AnimateClip(s, from, rc::kPillH / 2, to, rc::kRadius, rc::kOpenMs, rc::kEase);
+                if (s.placed) AnimateClip(s, from, rc::kPillH / 2, to, rc::CardRadius(look_), rc::kOpenMs, rc::kEase);
             } else {
                 // Folds: the card stays drawn while its clip closes to the pill (its body going back into the
                 // blur), then the pill is drawn.
                 s.open = false;
                 if (s.placed) {
-                    AnimateClip(s, from, rc::kRadius, to, rc::kPillH / 2, rc::kFoldMs, rc::kEase);
+                    AnimateClip(s, from, rc::CardRadius(look_), to, rc::kPillH / 2, rc::kFoldMs, rc::kEase);
                     s.foldAt = tick + kFoldMs;
                     s.foldStart = tick;
                     s.pillW = to.w;
@@ -1602,7 +1712,7 @@ void App::Layout() {
         // size with its clip, and a pill's picture with it; one never shown whole yet is shown whole at once.
         bool resized = s.placed && !morphing && (s.open || s.foldAt <= tick) && (b.w != s.clipTo.w || b.h != s.clipTo.h);
         if (resized) {
-            float r = s.open ? rc::kRadius : rc::kPillH / 2;
+            float r = s.open ? rc::CardRadius(look_) : rc::kPillH / 2;
             if (s.clipTo.w > 0 && !hidden_) {
                 if (!s.open) {
                     s.wasW = s.clipTo.w;
@@ -1631,8 +1741,8 @@ void App::Layout() {
             s.root.ImplicitAnimations(moves_);
             s.clip.Size({b.w * scale_, b.h * scale_});
             s.clipTo = {b.w, b.h};
-            s.clip.CornerRadius(s.open ? wfn::float2{rc::kRadius * scale_, rc::kRadius * scale_}
-                                       : wfn::float2{rc::kPillH / 2 * scale_, rc::kPillH / 2 * scale_});
+            float r = (s.open ? rc::CardRadius(look_) : rc::kPillH / 2) * scale_;
+            s.clip.CornerRadius({r, r});
             auto in = comp_.CreateScalarKeyFrameAnimation();
             in.InsertKeyFrame(0, 0);
             in.InsertKeyFrame(1, 1);
@@ -1660,9 +1770,10 @@ void App::MakeVisuals(Slot& s) {
     if (backdrop_) {
         s.glass = comp_.CreateSpriteVisual();
         s.glass.Brush(GlassBrush());
-        s.glass.IsVisible(glass_);
+        s.glass.IsVisible(glass_ && !chrome_);
         s.root.Children().InsertAtBottom(s.glass);
     }
+    DewPiece(s);
     s.sprite = comp_.CreateSpriteVisual();
     auto brush = comp_.CreateSurfaceBrush(s.surf);
     brush.Stretch(wuc::CompositionStretch::None);
@@ -1993,6 +2104,7 @@ void App::FadeOut(Slot& s) {
     batch.Completed([this, gone](auto&&, auto&&) {
         for (auto& k : slots_)
             if (k.get() == gone) {
+                k->dew.reset();
                 rootVisual_.Children().Remove(k->root);
                 k->root = nullptr;
             }
@@ -2003,24 +2115,28 @@ void App::FadeOut(Slot& s) {
     });
 }
 
+// The box a card covers (DIPs in the window): where it is, or `moving`, the whole way from where it was: a card
+// gliding to its new place shows on the whole way there, not only where it left and lands.
+rc::Box App::Covered(const Slot& s, bool moving) const {
+    rc::Box b = s.box;
+    if (!moving) return b;
+    float x = std::min(b.x, s.from.x), y = std::min(b.y, s.from.y);
+    return {x, y, std::max(b.Right(), s.from.Right()) - x, std::max(b.Bottom(), s.from.Bottom()) - y};
+}
+
 // The window takes clicks only on the cards: its region is their shapes (their boxes while they move).
 void App::SetRegion(bool moving) {
     HRGN all = CreateRectRgn(0, 0, 0, 0);
     for (auto& s : slots_) {
         if (s->gone || !s->placed) continue;
-        rc::Box b = s->box;
-        if (moving) {
-            // A card gliding to its new place shows on the whole way there, not only where it left and lands.
-            float x = std::min(b.x, s->from.x), y = std::min(b.y, s->from.y);
-            b = {x, y, std::max(b.Right(), s->from.Right()) - x, std::max(b.Bottom(), s->from.Bottom()) - y};
-        }
+        rc::Box b = Covered(*s, moving);
         int l = int(std::floor(b.x * scale_)), t = int(std::floor(b.y * scale_));
         int r = int(std::ceil(b.Right() * scale_)), btm = int(std::ceil(b.Bottom() * scale_));
         HRGN one;
         if (moving) {
             one = CreateRectRgn(l, t, r, btm);
         } else {
-            int d = int(std::ceil(2 * (s->open ? rc::kRadius : rc::kPillH / 2) * scale_));
+            int d = int(std::ceil(2 * (s->open ? rc::CardRadius(look_) : rc::kPillH / 2) * scale_));
             one = CreateRoundRectRgn(l, t, r + 1, btm + 1, d, d);
         }
         CombineRgn(all, all, one, RGN_OR);
@@ -2037,6 +2153,25 @@ void App::SetRegion(bool moving) {
         SetTimer(hwnd_, kRegionTimer, kMorphMs + 40, nullptr);
     }
     SetWindowRgn(hwnd_, all, TRUE);
+    if (!under_) return;
+    // 이슬's glass takes no clicks: its window is cut to the cards' boxes and as far round them as their shadows
+    // reach, so nothing of it lies over the rest of the screen.
+    const rc::dew::Reach& reach = rc::dew::kReach;
+    HRGN shade = CreateRectRgn(0, 0, 0, 0);
+    for (auto& s : slots_) {
+        if (s->gone || !s->placed) continue;
+        rc::Box b = Covered(*s, moving);
+        HRGN one = CreateRectRgn(int(std::floor((b.x - reach.side) * scale_)), int(std::floor((b.y - reach.up) * scale_)),
+                                 int(std::ceil((b.Right() + reach.side) * scale_)), int(std::ceil((b.Bottom() + reach.down) * scale_)));
+        CombineRgn(shade, shade, one, RGN_OR);
+        DeleteObject(one);
+    }
+    if (moving) {
+        HRGN old = CreateRectRgn(0, 0, 0, 0);
+        if (GetWindowRgn(under_, old) != ERROR) CombineRgn(shade, shade, old, RGN_OR);
+        DeleteObject(old);
+    }
+    SetWindowRgn(under_, shade, TRUE);
 }
 
 // A card changing is drawn again: a frame every 1/60 s, none at rest (the rings turn in composition: Spin).
@@ -2900,6 +3035,7 @@ void App::CheckFullscreen() {
         Wh_Log(L"back from a fullscreen app");
     }
     ShowWindow(hwnd_, full ? SW_HIDE : SW_SHOWNOACTIVATE);
+    if (under_) ShowWindow(under_, full ? SW_HIDE : SW_SHOWNOACTIVATE);
     if (full) {
         EdgeTimer(false);  // shown again: the next layout starts it
         Detach(false);
