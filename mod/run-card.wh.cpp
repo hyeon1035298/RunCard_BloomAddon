@@ -739,6 +739,7 @@ private:
         rc::Laid laid;
         rc::Box box;          // where it is going, DIPs in the window
         rc::Box from;         // where it was before its latest move (the region covers the way between)
+        bool rescaled = false;  // the scale changed since its last layout: `box` is where it is on the screen (Place)
         rc::Size clipTo;      // the size its clip shows or is animating to
         bool placed = false;  // has been put somewhere once
         std::string key;      // what the picture was drawn from
@@ -893,6 +894,7 @@ private:
     wucd::DesktopWindowTarget underTarget_{nullptr};
     std::unique_ptr<rc::glass::Chrome> chrome_;
     bool dewFailed_ = false;  // it could not be made: 이슬's cards keep their glass in their own window, with no shadow
+    bool gliding_ = false;    // the regions are the moving cards' boxes (SetRegion): kRegionTimer sets their shapes
 
     // ---- helpers ----
     void ReadLook(bool force);
@@ -925,6 +927,7 @@ private:
     void AnimateClip(Slot& s, rc::Size from, float fromR, rc::Size to, float toR, double ms, const float (&ease)[4]);
     void FadeOut(Slot& s);
     void SetRegion(bool moving);
+    void SettleRegion();
     void ArmFrames();
     std::string KeyOf(const Slot& s, rc::View view, double now) const;
     Slot* Find(const std::string& id);
@@ -1161,9 +1164,10 @@ void App::ReadLook(bool force) {
         }
     if (chrome_) chrome_->Paint(rc::dew::For(light), glass_ ? brush : nullptr);
     if (restyled) {
-        // A card's corner is the style's: every clip is set again at the next layout, the region now.
+        // A card's corner is the style's: every clip is set again at the next layout, the region now (after a glide
+        // under way).
         for (auto& s : slots_) s->clipTo = {};
-        if (hwnd_) SetRegion(false);
+        if (hwnd_) SettleRegion();
     }
 }
 
@@ -1341,6 +1345,7 @@ void App::Place() {
     GetDpiForMonitor(monitor_, MDT_EFFECTIVE_DPI, &dx, &dy);
     float scale = dx / 96.0f * float(cfg_.size) / 100.0f;
     bool rescaled = scale != scale_;
+    float scaleWas = scale_;
     scale_ = scale;
     int w = work_.right - work_.left, h = work_.bottom - work_.top;
     area_ = {0, 0, w / scale_, h / scale_};
@@ -1358,6 +1363,10 @@ void App::Place() {
             s->key.clear();
             s->clipTo = {};  // the clip is in pixels: set again at the next layout
             DewPiece(*s);    // ... and so are its lines and shadows in 이슬
+            // Where the card is on the screen, in the new units: the place it glides from (Layout, Covered).
+            float k = scaleWas / scale_;
+            s->box = {s->box.x * k, s->box.y * k, s->box.w * k, s->box.h * k};
+            s->rescaled = true;
         }
 }
 
@@ -1734,6 +1743,12 @@ void App::Layout() {
         bool newPlace = !s.placed || s.box.x != b.x || s.box.y != b.y || s.box.w != b.w || s.box.h != b.h;
         moved = moved || newPlace;
         s.from = s.placed && newPlace ? s.box : b;
+        if (s.rescaled) {
+            // Rescaled, it has its new size at once (the clip is set, not animated) and glides at that size.
+            s.from.w = std::max(s.from.w, b.w);
+            s.from.h = std::max(s.from.h, b.h);
+            s.rescaled = false;
+        }
         s.box = b;
         wfn::float3 at{std::round(b.x * scale_), std::round(b.y * scale_), 0};
         if (!s.placed) {
@@ -2111,7 +2126,7 @@ void App::FadeOut(Slot& s) {
         slots_.erase(std::remove_if(slots_.begin(), slots_.end(),
                                     [](const std::unique_ptr<Slot>& k) { return k->gone && !k->root; }),
                      slots_.end());
-        SetRegion(false);
+        SettleRegion();
     });
 }
 
@@ -2124,19 +2139,31 @@ rc::Box App::Covered(const Slot& s, bool moving) const {
     return {x, y, std::max(b.Right(), s.from.Right()) - x, std::max(b.Bottom(), s.from.Bottom()) - y};
 }
 
+// The cards' shapes as the region, unless cards are gliding: then once they are there (kRegionTimer). Cut to where
+// the cards will be while they are on their way, the window would show them in part; in 이슬 the glass under them,
+// which the cut does not reach, would show bare.
+void App::SettleRegion() {
+    if (!gliding_) SetRegion(false);
+}
+
 // The window takes clicks only on the cards: its region is their shapes (their boxes while they move).
 void App::SetRegion(bool moving) {
+    gliding_ = moving;
+    // 이슬's glass is in the window underneath, cut by the same clip as the picture but not by this region: a region
+    // through a corner's edge pixels would take the picture's frost and rim off them and leave the glass bare. There
+    // the region lies a pixel outside every card, and the clip alone gives the picture its shape.
+    int past = under_ ? 1 : 0;
     HRGN all = CreateRectRgn(0, 0, 0, 0);
     for (auto& s : slots_) {
         if (s->gone || !s->placed) continue;
         rc::Box b = Covered(*s, moving);
-        int l = int(std::floor(b.x * scale_)), t = int(std::floor(b.y * scale_));
-        int r = int(std::ceil(b.Right() * scale_)), btm = int(std::ceil(b.Bottom() * scale_));
+        int l = int(std::floor(b.x * scale_)) - past, t = int(std::floor(b.y * scale_)) - past;
+        int r = int(std::ceil(b.Right() * scale_)) + past, btm = int(std::ceil(b.Bottom() * scale_)) + past;
         HRGN one;
         if (moving) {
             one = CreateRectRgn(l, t, r, btm);
         } else {
-            int d = int(std::ceil(2 * (s->open ? rc::CardRadius(look_) : rc::kPillH / 2) * scale_));
+            int d = int(std::ceil(2 * (s->open ? rc::CardRadius(look_) : rc::kPillH / 2) * scale_)) + 2 * past;
             one = CreateRoundRectRgn(l, t, r + 1, btm + 1, d, d);
         }
         CombineRgn(all, all, one, RGN_OR);
@@ -2258,7 +2285,7 @@ void App::OnSettings() {
     for (auto& s : slots_) s->key.clear();
     Place();
     Update();
-    SetRegion(false);
+    SettleRegion();
 }
 
 void App::OnLink(WPARAM what, std::string* line) {
@@ -2879,13 +2906,13 @@ void App::OnEditChange() {
 
 LRESULT App::EditColors(HDC dc) {
     auto ref = [](uint32_t argb) { return RGB(BYTE(argb >> 16), BYTE(argb >> 8), BYTE(argb)); };
-    if (!editBrush_ || editBg_ != look_.btn) {
+    if (!editBrush_ || editBg_ != look_.field) {
         if (editBrush_) DeleteObject(editBrush_);
-        editBrush_ = CreateSolidBrush(ref(look_.btn));
-        editBg_ = look_.btn;
+        editBrush_ = CreateSolidBrush(ref(look_.field));
+        editBg_ = look_.field;
     }
     SetTextColor(dc, ref(look_.text));
-    SetBkColor(dc, ref(look_.btn));
+    SetBkColor(dc, ref(look_.field));
     return reinterpret_cast<LRESULT>(editBrush_);
 }
 

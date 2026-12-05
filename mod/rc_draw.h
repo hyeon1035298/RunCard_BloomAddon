@@ -39,6 +39,7 @@ struct Palette {
     uint32_t surface, line, text, dim, faint, row, accent, accentInk, accentSoft, ok, danger, track, btn, btnHover,
         btnEdge, well, hover, mark;
     uint32_t shine;  // a working headline's resting tone, under the light swept over it
+    uint32_t field;  // the box to type in, opaque (the window's edit box takes its colour); the default style's is a button's
     // A filled control (a primary button, the lit send button) and the words on it; a picked choice's row, its words,
     // its note, its ring or box and the tick in a filled box.
     uint32_t fill, fillInk, picked, pickedText, pickedNote, pickedMark, pickedTick;
@@ -77,6 +78,7 @@ inline Palette MakePalette(bool light, uint32_t accent, int glass = -1) {
         uint32_t alpha = uint32_t(std::lround(2.55 * (100 - std::clamp(glass, 0, 100))));
         p.surface = (light ? 0x00F4F4F5u : 0x0018181Bu) | alpha << 24;
     }
+    p.field = p.btn;
     p.fill = p.accent, p.fillInk = p.accentInk;
     p.picked = p.accentSoft, p.pickedText = p.text, p.pickedNote = p.dim, p.pickedMark = p.accent, p.pickedTick = p.accentInk;
     return p;
@@ -94,7 +96,7 @@ inline Palette MakeDewPalette(bool light, uint32_t accent, uint32_t accentLight,
                 : frosted ? k.tint
                           : (k.ground & 0x00FFFFFF) | uint32_t(std::lround(2.55 * (100 - std::clamp(glass, 0, 100)))) << 24;
     p.dim = k.dim, p.faint = k.faint, p.shine = k.faint;
-    p.btn = k.ctl, p.btnHover = k.ctlHover, p.ctlTop = k.ctlTop;
+    p.btn = k.ctl, p.btnHover = k.ctlHover, p.field = k.field, p.well = k.well, p.ctlTop = k.ctlTop;
     p.btnEdge = k.faint & 0x00FFFFFF;  // no outline at rest: the box to type in gets one as it takes the keys
     p.rimTop = k.rimTop, p.rimMid = k.rimMid, p.rimBottom = k.rimBottom;
     p.selTop = k.selTop, p.selBottom = k.selBottom;
@@ -532,10 +534,13 @@ public:
     // A folded card as its mark alone, in a circle (pill.width = icon): no words and no clock until it opens.
     void IconPill(bool on) { iconPill_ = on; }
 
-    // Lets go of what it keeps between draws (text formats, the round stroke): a lost device, made again as needed.
+    // Lets go of what it keeps between draws (text formats, the round stroke, 이슬's rim): a lost device, made again
+    // as needed.
     void Reset() {
         formats_.clear();
         round_.Reset();
+        rim_.Reset();
+        rimDevice_.Reset();
     }
 
 private:
@@ -544,6 +549,16 @@ private:
     ComPtr<IDWriteFontFallback> fallback_;
     ComPtr<IDWriteTypography> tabular_;
     ComPtr<ID2D1SolidColorBrush> brush_;
+    // 이슬's rim (DewBody), kept between draws: the brush for its three stops on the device it was made on.
+    ComPtr<ID2D1LinearGradientBrush> rim_;
+    ComPtr<ID2D1Device> rimDevice_;
+    uint32_t rimStops_[3] = {};
+    // 이슬's slivers (Sliver), kept by size: a card draws the same few on every frame.
+    struct KeptSliver {
+        float w, h, radius, dy;
+        ComPtr<ID2D1PathGeometry> shape;
+    };
+    std::vector<KeptSliver> slivers_;
     ID2D1DeviceContext* dc_ = nullptr;
     const Palette* p_ = nullptr;
     Pointer ptr_;
@@ -718,18 +733,37 @@ private:
     }
 
     // 이슬's body: the frost to the card's very edge and a rim inside it, bright along the top and fading down. The
-    // dark line outside and the shadows are the window's (they lie past the picture).
+    // dark line outside and the shadows are the window's (they lie past the picture). The frost is a plain rectangle:
+    // whoever shows the picture cuts it to the card's shape (the window's clip, which cuts the glass under it too, so
+    // frost and glass thin out together along a corner).
     void DewBody(float w, float h, float radius) {
-        Fill({0, 0, w, h}, radius, p_->surface);
-        const D2D1_GRADIENT_STOP stops[] = {{0, si::draw_impl::Color(p_->rimTop, alpha_)},
-                                            {dew::kRimMidAt, si::draw_impl::Color(p_->rimMid, alpha_)},
-                                            {1, si::draw_impl::Color(p_->rimBottom, alpha_)}};
-        ComPtr<ID2D1GradientStopCollection> ramp;
-        ComPtr<ID2D1LinearGradientBrush> rim;
-        if (FAILED(dc_->CreateGradientStopCollection(stops, 3, &ramp)) ||
-            FAILED(dc_->CreateLinearGradientBrush({{0, 0}, {0, h}}, ramp.Get(), &rim)))
-            return;
-        dc_->DrawRoundedRectangle({{0.5f, 0.5f, w - 0.5f, h - 0.5f}, radius - 0.5f, radius - 0.5f}, rim.Get(), 1);
+        Color(p_->surface);
+        dc_->FillRectangle({0, 0, w, h}, brush_.Get());
+        if (ID2D1Brush* rim = Rim(h))
+            dc_->DrawRoundedRectangle({{0.5f, 0.5f, w - 0.5f, h - 0.5f}, radius - 0.5f, radius - 0.5f}, rim, 1);
+    }
+
+    // The rim's brush down a body `h` tall: made once for the palette's three stops (and the dc's device), then only
+    // stretched to the height.
+    ID2D1Brush* Rim(float h) {
+        const uint32_t stops[3] = {p_->rimTop, p_->rimMid, p_->rimBottom};
+        ComPtr<ID2D1Device> device;
+        dc_->GetDevice(&device);
+        if (!rim_ || device != rimDevice_ || !std::equal(stops, stops + 3, rimStops_)) {
+            const D2D1_GRADIENT_STOP ramp[] = {{0, si::draw_impl::Color(stops[0])},
+                                               {dew::kRimMidAt, si::draw_impl::Color(stops[1])},
+                                               {1, si::draw_impl::Color(stops[2])}};
+            ComPtr<ID2D1GradientStopCollection> made;
+            rim_.Reset();
+            if (FAILED(dc_->CreateGradientStopCollection(ramp, 3, &made)) ||
+                FAILED(dc_->CreateLinearGradientBrush({{0, 0}, {0, h}}, made.Get(), &rim_)))
+                return nullptr;
+            rimDevice_ = device;
+            std::copy(stops, stops + 3, rimStops_);
+        }
+        rim_->SetEndPoint({0, h});
+        rim_->SetOpacity(alpha_);
+        return rim_.Get();
     }
 
     // A raised control's edge (a button, the box to type in): a hairline round it. 이슬 has no outline: a light along
@@ -754,18 +788,35 @@ private:
     // The sliver of the rounded `r` that the same shape `dy` lower leaves uncovered: a line one DIP thick along its
     // top edge (`dy` 1) or its bottom edge (-1), following the corners.
     void Sliver(D2D1_RECT_F r, float radius, float dy, uint32_t argb) {
+        ID2D1Geometry* sliver = SliverShape(r.right - r.left, r.bottom - r.top, radius, dy);
+        if (!sliver) return;
+        D2D1_MATRIX_3X2_F was;
+        dc_->GetTransform(&was);
+        dc_->SetTransform(D2D1::Matrix3x2F::Translation(r.left, r.top) * was);
+        Color(argb);
+        dc_->FillGeometry(sliver, brush_.Get());
+        dc_->SetTransform(was);
+    }
+
+    // ... its shape at (0, 0), kept (slivers_): the few sizes a card has are made once. A shape whose size changes
+    // every frame (보내기 growing into the box) would fill the list, so a full list starts over.
+    ID2D1Geometry* SliverShape(float w, float h, float radius, float dy) {
+        for (const KeptSliver& k : slivers_)
+            if (k.w == w && k.h == h && k.radius == radius && k.dy == dy) return k.shape.Get();
         ComPtr<ID2D1RoundedRectangleGeometry> shape, moved;
         ComPtr<ID2D1PathGeometry> sliver;
         ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(d2d_->CreateRoundedRectangleGeometry({r, radius, radius}, &shape)) ||
-            FAILED(d2d_->CreateRoundedRectangleGeometry({{r.left, r.top + dy, r.right, r.bottom + dy}, radius, radius}, &moved)) ||
+        if (FAILED(d2d_->CreateRoundedRectangleGeometry({{0, 0, w, h}, radius, radius}, &shape)) ||
+            FAILED(d2d_->CreateRoundedRectangleGeometry({{0, dy, w, h + dy}, radius, radius}, &moved)) ||
             FAILED(d2d_->CreatePathGeometry(&sliver)) || FAILED(sliver->Open(&sink)))
-            return;
+            return nullptr;
         HRESULT hr = shape->CombineWithGeometry(moved.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
-        if (FAILED(sink->Close()) || FAILED(hr)) return;
-        Color(argb);
-        dc_->FillGeometry(sliver.Get(), brush_.Get());
+        if (FAILED(sink->Close()) || FAILED(hr)) return nullptr;
+        if (slivers_.size() >= kSliversKept) slivers_.clear();
+        slivers_.push_back({w, h, radius, dy, sliver});
+        return slivers_.back().shape.Get();
     }
+    static constexpr size_t kSliversKept = 48;
 
     // The format for the words (kept: formats_). Plain: one line, centred in its height; Wrap: lines wrapped from the
     // top; Centre: plain and centred across too (a glyph).
@@ -1171,7 +1222,7 @@ private:
         L.hits.push_back({{r.left, r.top, send.left - 1, r.bottom}, Act::Field});
         if (lit) L.hits.push_back({send, Act::Say});
         if (!dc_) return;
-        Fill(r, kBtnH / 2, p.btn);
+        Fill(r, kBtnH / 2, p.field);
         ControlEdge(r, kBtnH / 2, FieldEdge(c));
         SendButton(send, lit);
         if (c.focused) return;  // the edit box shows the words
@@ -1197,7 +1248,9 @@ private:
         int n = std::clamp(Lines(a.body, RequestW(w), kRequestSize, DWRITE_FONT_WEIGHT_NORMAL, mono_), 1, kRequestLines);
         float h = 10 + n * kRequestLineH + 8;
         if (dc_) {
-            Fill({kPad - 2, y, w - kPad + 2, y + h}, RowRadius(p), p.well);
+            D2D1_RECT_F block{kPad - 2, y, w - kPad + 2, y + h};
+            Fill(block, RowRadius(p), p.well);
+            if (p.dew) Sliver(block, RowRadius(p), 1, p.ctlTop);  // raised like a control: lighter, a light along its top
             Wrapped(a.body, kPad + 6, y + 9, RequestW(w), kRequestSize, DWRITE_FONT_WEIGHT_NORMAL, n, kRequestLineH, p.row,
                     mono_);
         }
@@ -1373,6 +1426,23 @@ private:
         return out;
     }
 
+    // `a` to `b` by `t` as the two show over whatever is under them: the mix of what each would leave there. (Mix of
+    // a see-through light and an opaque dark passes through a bright half-opaque colour neither of them is.) For
+    // two opaque colours it is Mix.
+    static uint32_t MixShown(uint32_t a, uint32_t b, float t) {
+        if (t <= 0) return a;
+        if (t >= 1) return b;
+        if ((a >> 24) == 0xFF && (b >> 24) == 0xFF) return Mix(a, b, t);
+        float aa = float(a >> 24), ba = float(b >> 24), alpha = aa + (ba - aa) * t;
+        if (alpha <= 0) return 0;
+        uint32_t out = uint32_t(std::lround(alpha)) << 24;
+        for (int s = 0; s < 24; s += 8) {
+            float x = float((a >> s) & 0xFF) * aa, z = float((b >> s) & 0xFF) * ba;
+            out |= uint32_t(std::clamp(std::lround((x + (z - x) * t) / alpha), 0L, 255L)) << s;
+        }
+        return out;
+    }
+
     // 보내기 pressed: the button's shape grows left and right into the row to type in, its word fading
     // where it is, its glyph going along to the row's end, where it turns into the round send button; the other
     // buttons go with a slight shrink and blur. m.sayBack: the row folded unsent, the same played back (the box
@@ -1419,7 +1489,7 @@ private:
         }
         // The shape: the button's rect, fill and edge to the box's.
         D2D1_RECT_F r{lerp(from.left, to.left), y, lerp(from.right, to.right), y + kBtnH};
-        Fill(r, kBtnH / 2, Mix(ptr_.hover == Act::Reply ? p.btnHover : p.btn, p.btn, g));
+        Fill(r, kBtnH / 2, MixShown(ptr_.hover == Act::Reply ? p.btnHover : p.btn, p.field, g));
         ControlEdge(r, kBtnH / 2, Mix(p.btnEdge, FieldEdge(box), g));
         float word = fades.word;
         if (word > 0.002f)

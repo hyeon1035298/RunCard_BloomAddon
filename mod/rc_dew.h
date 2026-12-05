@@ -31,8 +31,10 @@ struct Look {
     uint32_t rimTop, rimMid, rimBottom;
     Shadow shadows[2];
     uint32_t dim, faint;           // the quieter words
-    uint32_t ctl, ctlHover;        // a raised control (opaque: the box to type in is a window of its own)
-    uint32_t ctlTop;               // the light along a raised control's top (it has no outline)
+    uint32_t ctl, ctlHover;        // a raised control: a lighter piece of the same glass
+    uint32_t field;                // the box to type in: `ctl` over the ground, opaque (the edit box is a window of its own)
+    uint32_t well;                 // a block inside a card (a request's words): lighter than the glass too
+    uint32_t ctlTop;               // the light along a raised control's or a block's top (neither has an outline)
     uint32_t selTop, selBottom;    // a filled control's or row's top light and bottom shade
 };
 
@@ -46,8 +48,10 @@ constexpr Look kDark{
     .shadows = {{0x80060414, 28, 70}, {0x4D060414, 2, 8}},
     .dim = 0xFFCDCDD5,
     .faint = 0xFFBDBDC7,
-    .ctl = 0xFF3B3B3F,
-    .ctlHover = 0xFF46464A,
+    .ctl = 0x1FFFFFFF,
+    .ctlHover = 0x2EFFFFFF,
+    .field = 0xFF3B3B3F,
+    .well = 0x12FFFFFF,
     .ctlTop = 0x1CFFFFFF,
     .selTop = 0x2EFFFFFF,
     .selBottom = 0x1F040408,
@@ -63,8 +67,10 @@ constexpr Look kLight{
     .shadows = {{0x3828183C, 28, 70}, {0x1F28183C, 2, 8}},
     .dim = 0xFF3F3F46,
     .faint = 0xFF4C4C55,
-    .ctl = 0xFFF9F9F9,
+    .ctl = 0xD1FAFAFA,
     .ctlHover = 0xFFEEEEF1,
+    .field = 0xFFF9F9F9,
+    .well = 0x94FAFAFA,
     .ctlTop = 0xE6FAFAFA,
     .selTop = 0x33FAFAFA,
     .selBottom = 0x1A040408,

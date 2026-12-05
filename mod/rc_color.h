@@ -22,6 +22,15 @@ inline double Contrast(uint32_t a, uint32_t b) {
     return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
 }
 
+// `top` as it shows over the opaque `ground`: its own alpha's share of it, the rest the ground's.
+inline uint32_t Over(uint32_t top, uint32_t ground) {
+    double a = (top >> 24) / 255.0;
+    uint32_t out = 0xFF000000u;
+    for (int s = 0; s < 24; s += 8)
+        out |= uint32_t(std::lround(((top >> s) & 0xFF) * a + ((ground >> s) & 0xFF) * (1 - a))) << s;
+    return out;
+}
+
 // OKLCH: lightness (0-1), chroma and hue (0-360) in a space where equal steps look equal. A colour darkened here keeps
 // the hue it is seen as (in HSL a red darkened turns toward orange).
 struct Oklch {

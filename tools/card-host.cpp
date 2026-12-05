@@ -379,7 +379,8 @@ void KinChecks(bool ko) {
     Check(SubtasksDefault() == std::optional<bool>(false), "subs: card.subtasks is in the settings, off by default");
     {
         std::string wh = AddonFile(L"mod\\run-card.wh.cpp");
-        Check(wh.find("  - subtasks: false\n") != std::string::npos && wh.find("bool subtasks = false;") != std::string::npos,
+        // (No line end in what is looked for: a checkout may have either kind.)
+        Check(wh.find("  - subtasks: false") != std::string::npos && wh.find("bool subtasks = false;") != std::string::npos,
               "subs: the add-on's own default is off too");
     }
 
@@ -599,6 +600,22 @@ bool SavePng(IWICImagingFactory* wic, IWICBitmap* bitmap, const wchar_t* path) {
 const rc::Motion* MotionOf(const Shot& s) { return s.motion ? &*s.motion : nullptr; }
 const rc::Ask* AskOf(const Shot& s) { return s.ask ? &*s.ask : nullptr; }
 
+// A shot drawn at the dc's transform as the cards' window shows it. 이슬's body is a plain rectangle that the window's
+// clip cuts to the card's shape; here a layer of that shape does.
+rc::Laid Shown(ID2D1Factory1* d2d, ID2D1DeviceContext* dc, rc::Painter& painter, const Shot& s, const rc::Palette& p, bool ko,
+               bool ring) {
+    ComPtr<ID2D1RoundedRectangleGeometry> shape;
+    if (p.dew) {
+        rc::Laid at = painter.Run(nullptr, s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, false, MotionOf(s));
+        float r = s.view == rc::View::Pill ? rc::kPillH / 2 : rc::CardRadius(p);
+        if (SUCCEEDED(d2d->CreateRoundedRectangleGeometry({{0, 0, at.w, at.h}, r, r}, &shape)))
+            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), shape.Get()), nullptr);
+    }
+    rc::Laid L = painter.Run(dc, s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, ring, MotionOf(s));
+    if (shape) dc->PopLayer();
+    return L;
+}
+
 // Rows of shots, each theme a band (dark over light), at twice the size, into a PNG.
 bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, const std::vector<std::vector<Shot>>& rows,
             bool ko, uint32_t accentDark, uint32_t accentLight, bool dew, const wchar_t* path) {
@@ -648,7 +665,7 @@ bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, c
             for (auto& s : rows[r]) {
                 dc->SetTransform(D2D1::Matrix3x2F::Translation(x, y) * D2D1::Matrix3x2F::Scale(kScale, kScale));
                 painter.IconPill(s.icon);
-                rc::Laid L = painter.Run(dc.Get(), s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, true, MotionOf(s));
+                rc::Laid L = Shown(d2d, dc.Get(), painter, s, p, ko, true);
                 painter.IconPill(false);
                 x += L.w + kGap;
             }
@@ -690,7 +707,7 @@ Picture Draw1(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter,
     dc->BeginDraw();
     dc->Clear(D2D1::ColorF(0, 0));
     dc->SetTransform(D2D1::Matrix3x2F::Scale(2, 2));
-    out.laid = painter.Run(dc.Get(), s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, false, MotionOf(s));
+    out.laid = Shown(d2d, dc.Get(), painter, s, p, ko, false);
     painter.IconPill(false);
     if (FAILED(dc->EndDraw())) return out;
     out.px.resize(size_t(out.w) * out.h * 4);
@@ -816,20 +833,31 @@ void DewChecks() {
     const std::pair<uint32_t, uint32_t> accents[] = {{0xFFFF7A9E, 0xFFE04E78}, {0xFFB49CFF, 0xFF7B5BDB}, {0xFF72B6FF, 0xFF2F72D6},
                                                      {0xFF5ED3AE, 0xFF168F6C}, {0xFFFF9B5E, 0xFFD9652A}, {0xFFEDC94F, 0xFFA87C00},
                                                      {0xFFE4E4E4, 0xFF2E2E2E}};
-    bool reads = true, stands = true, words = true, same = true;
+    bool reads = true, stands = true, words = true, same = true, raised = true;
     for (auto [dark, light] : accents)
         for (bool isLight : {false, true}) {
             rc::Palette d = rc::MakeDewPalette(isLight, isLight ? light : dark, light), p = rc::MakePalette(isLight, isLight ? light : dark);
             reads = reads && rc::Contrast(d.fillInk, d.fill) >= 4.5 && d.picked == d.fill && d.pickedText == d.fillInk;
             stands = stands && (isLight || rc::Contrast(d.fill, d.surface) >= rc::dew::kSelStandOut);
             for (uint32_t ink : {d.text, d.dim, d.faint, d.row}) words = words && rc::Contrast(ink, d.surface) >= 4.5;
-            words = words && rc::Contrast(d.text, d.btn) >= 4.5 && rc::Contrast(d.text, d.btnHover) >= 4.5;
-            same = same && !p.dew && p.fill == p.accent && p.fillInk == p.accentInk && p.picked == p.accentSoft &&
+            // A button and a request's block are see-through pieces of the body: as they show over it.
+            uint32_t ground = rc::dew::For(isLight).ground;
+            for (uint32_t under : {d.btn, d.btnHover, d.field})
+                words = words && rc::Contrast(d.text, rc::Over(under, ground)) >= 4.5;
+            words = words && rc::Contrast(d.row, rc::Over(d.well, ground)) >= 4.5;
+            // The box to type in is a button's colour made opaque (a step of a channel apart at most: the alpha's rounding).
+            uint32_t shown = rc::Over(d.btn, ground);
+            for (int s = 0; s < 24; s += 8) raised = raised && std::abs(int((d.field >> s) & 0xFF) - int((shown >> s) & 0xFF)) <= 1;
+            raised = raised && (d.field >> 24) == 0xFF && rc::Luminance(rc::Over(d.btn, ground)) > rc::Luminance(ground) &&
+                     rc::Luminance(rc::Over(d.well, ground)) > rc::Luminance(ground) &&
+                     rc::Luminance(rc::Over(d.btn, ground)) > rc::Luminance(rc::Over(d.well, ground));
+            same = same && !p.dew && p.field == p.btn && p.fill == p.accent && p.fillInk == p.accentInk && p.picked == p.accentSoft &&
                    p.pickedText == p.text && p.pickedNote == p.dim && p.pickedMark == p.accent && p.pickedTick == p.accentInk;
         }
     Check(reads, "dew: off-white words read at 4.5:1 on the filled shade of every accent, both themes");
     Check(stands, "dew: the filled shade stands out from the dark ground (gray's is lifted)");
-    Check(words, "dew: the card's words read at 4.5:1 on its ground and its controls");
+    Check(words, "dew: the card's words read at 4.5:1 on its ground, its controls and a request's block");
+    Check(raised, "dew: a button and a request's block are lighter than the body, a button the lighter; the box to type in is a button's colour, opaque");
     Check(same, "dew: the default style's filled and picked colours are the accent's, as before");
     Check(rc::CardRadius(rc::MakePalette(false, 0xFFFF7A9E)) == rc::kRadius && rc::RowRadius(rc::MakePalette(true, 0xFFE04E78)) == 8,
           "dew: the default style keeps its corners");
