@@ -260,6 +260,7 @@ struct ToolRec {
     std::wstring name;
     Ms startedAt = 0;
     std::optional<std::string> agentId;
+    std::string stops;  // the background task a TaskStop or KillShell call stops (no notification follows a stop)
 };
 
 struct Seen {
@@ -606,7 +607,15 @@ inline void ToolCall(Session& s, json::Val toolUseId, json::Val name, json::Val 
         CountChangedFile(s, tool, input);
     }
     std::string id = Begin(s, st, now);
-    if (toolUseId.IsString()) s.tools[std::string(toolUseId.Str())] = ToolRec{id, tool, now, agentId};
+    if (!toolUseId.IsString()) return;
+    ToolRec rec{id, tool, now, agentId, {}};
+    if ((tool == L"TaskStop" || tool == L"KillShell") && input.IsObjectLike())
+        for (const char* key : {"task_id", "shell_id"})
+            if (json::Val target = input[key]; target.IsString() && lotmap::IsTaskId(target.Str())) {
+                rec.stops = std::string(target.Str());
+                break;
+            }
+    s.tools[std::string(toolUseId.Str())] = std::move(rec);
 }
 
 inline void ToolResult(Session& s, json::Val block, json::Val line, Ms now) {
@@ -640,6 +649,8 @@ inline void ToolResult(Session& s, json::Val block, json::Val line, Ms now) {
         return;
     }
     Finish(s, rec.entryId, refused ? Status::Block : isError ? Status::Err : Status::Ok, now);
+    // A stopped background task gets no notification: the stop's own answer ends it.
+    if (!rec.stops.empty() && !refused && !isError) Settle(s, rec.stops, Status::Ok, now);
     // How a subagent can end without an end_turn: a workflow agent hands in its StructuredOutput and stops,
     // and a foreground Agent call's result names the agent it ran.
     if (rec.agentId && rec.name == L"StructuredOutput" && !refused && !isError) TurnComplete(s, rec.agentId, false, now);

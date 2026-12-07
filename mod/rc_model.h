@@ -127,6 +127,7 @@ struct Card {
     // Its subs (T3 sub-sessions, and its own subagents; their steps are among `steps`, marked).
     int kidsRunning = 0;      // sub-sessions still at work: the card stays while there are any
     int agentsRunning = 0;    // its own subagents still at work (background agents, workflow agents: past the turn too)
+    int tasksRunning = 0;  // background commands it started still running (Bash or Monitor run on, past the turn too)
     Ms subsEnd = 0;           // when the last of its subs' steps shown ended (WorkOn; its subs may be hidden after)
     std::wstring subAsk;      // the row answers a sub's question: whose ("하위 · 문서 정리"); empty: none
 };
@@ -444,7 +445,22 @@ inline int AgentsAtWork(const si::Board& b, Ms now) {
     return n;
 }
 
-inline Card CardOf(const si::SessionView& v, bool ko, Ms now = 0) {
+// The background commands still running (a Bash or Monitor call that ran on: its entry open until the task's
+// notification or a stop's answer ends it). Agents are counted by AgentsAtWork. Only those begun since `since` (when
+// the Claude Code now running started: its background commands end with it) and within kTaskMaxMs (the longest
+// Claude Code lets one run) count, so one whose end was never written does not keep a card working.
+constexpr Ms kTaskMaxMs = 2 * 60 * 60 * 1000;
+inline int TasksAtWork(const si::Board& b, Ms since, Ms now) {
+    int n = 0;
+    for (const si::Entry& e : b.entries) {
+        if (e.task.empty() || e.status != si::Status::Run || e.endedAt || KindOf(e.tool) == Icon::Agent) continue;
+        if (e.startedAt < since || (now && now - e.startedAt >= kTaskMaxMs)) continue;
+        n++;
+    }
+    return n;
+}
+
+inline Card CardOf(const si::SessionView& v, bool ko, Ms now = 0, Ms since = 0) {
     Card c;
     c.id = v.id;
     c.title = v.title.empty() ? v.project : v.title;
@@ -455,6 +471,7 @@ inline Card CardOf(const si::SessionView& v, bool ko, Ms now = 0) {
     c.filesChanged = v.map.filesChanged;
     c.steps = StepsOf(v.map, ko);
     c.agentsRunning = AgentsAtWork(v.map, now);
+    c.tasksRunning = TasksAtWork(v.map, since, now);
     c.asking = v.status == si::SessionState::Ask;
     if (c.asking)
         for (auto it = c.steps.rbegin(); it != c.steps.rend(); ++it)
@@ -767,13 +784,19 @@ inline int SubsAtWork(const Card& c) {
 inline void WorkOn(Card& c) {
     for (const Step& s : c.steps)
         if (s.sub && s.endedAt) c.subsEnd = std::max(c.subsEnd, *s.endedAt);
-    if (c.phase == Phase::Done && SubsAtWork(c) > 0) c.phase = Phase::Work;
+    if (c.phase == Phase::Done && (SubsAtWork(c) > 0 || c.tasksRunning > 0)) c.phase = Phase::Work;
 }
 
-// Whether a card is still shown at `now`: its turn runs, a sub still works, or it ended (the turn, its subs' last
+// Work going on past the turn: its subs, or the background commands of a turn that worked on (WorkOn; a stopped one's
+// do not keep it).
+inline bool WorksOn(const Card& c) {
+    return SubsAtWork(c) > 0 || (c.tasksRunning > 0 && c.phase == Phase::Work);
+}
+
+// Whether a card is still shown at `now`: its turn runs, work goes on past it, or it ended (the turn, its subs' last
 // steps, and `lastKid`: when a sub was last seen at work) less than `doneMs` ago.
 inline bool Lingers(const Card& c, Ms now, double doneMs, Ms lastKid = 0) {
-    if (!c.turnEnd || SubsAtWork(c) > 0) return true;
+    if (!c.turnEnd || WorksOn(c)) return true;
     Ms end = std::max(*c.turnEnd, lastKid);
     for (const Step& s : c.steps)
         if (s.sub && s.endedAt) end = std::max(end, *s.endedAt);

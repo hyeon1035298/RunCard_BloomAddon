@@ -247,6 +247,33 @@ void BoardLiveChecks() {
     call("late", kT0 + 6000 + sb::kLiveMs + 2000, false);
     Check(s.board.live.size() == 1 && s.board.live.count("late"), "board live: agents silent past kLiveMs are forgotten");
 
+    // A background command stays open past its call's answer; a TaskStop's answer ends it (no notification follows).
+    {
+        sb::Session t;
+        auto doc = [](const char* text) {
+            auto d = std::make_unique<si::json::Doc>();
+            d->Parse(text);
+            return d;
+        };
+        auto run = doc(R"({"id":"tu1","name":"Bash","input":{"command":"sleep 300","run_in_background":true}})");
+        sb::ToolCall(t, run->Root()["id"], run->Root()["name"], run->Root()["input"], std::nullopt, kT0);
+        auto ran = doc(R"({"tool_use_id":"tu1"})");
+        auto ranLine = doc(R"({"toolUseResult":{"backgroundTaskId":"bg1"}})");
+        sb::ToolResult(t, ran->Root(), ranLine->Root(), kT0 + 100);
+        auto open = [&] {
+            return std::any_of(t.board.entries.begin(), t.board.entries.end(),
+                               [](const si::Entry& e) { return e.task == "bg1" && e.status == si::Status::Run; });
+        };
+        bool runs = open();
+        auto stop = doc(R"({"id":"tu2","name":"TaskStop","input":{"task_id":"bg1"}})");
+        sb::ToolCall(t, stop->Root()["id"], stop->Root()["name"], stop->Root()["input"], std::nullopt, kT0 + 5000);
+        auto stopped = doc(R"({"tool_use_id":"tu2"})");
+        auto stoppedLine = doc(R"({"toolUseResult":{"message":"stopped"}})");
+        sb::ToolResult(t, stopped->Root(), stoppedLine->Root(), kT0 + 5100);
+        Check(runs && !open(),
+              "board tasks: a background command runs on past its answer, a TaskStop's answer ends it");
+    }
+
     // A question the session waits on stays among the kept entries however much work comes after it.
     sb::Session q;
     si::board::Start ask = sb::MakeStart(si::Station::You, L"Question", si::From::Core);
@@ -444,6 +471,35 @@ void KinChecks(bool ko) {
         rc::WorkOn(over2);
         Check(over2.agentsRunning == 0 && over2.phase == rc::Phase::Done && over2.subsEnd == kT0 + 6400,
               "subagents: all ended, done; the time it took runs to its subs' last step");
+    }
+    // A background command (a Bash or Monitor call run on) at work past the turn: the card works on, its headline the
+    // command's, with no Stop. One begun before this Claude Code started, or older than the longest one may run, does
+    // not keep it; nor does a stopped turn's.
+    {
+        si::SessionView v = MainSession(true);
+        si::Entry bg = E("Bash", L"Wait for the build", 2.5, -1);
+        bg.task = "bg1";
+        v.map.entries.push_back(bg);
+        Ms at = kT0 + 8000;
+        rc::Card w = rc::CardOf(v, ko, at);
+        rc::WorkOn(w);
+        w.stoppable = true;
+        const rc::Step* under = rc::Under(w);
+        Check(w.tasksRunning == 1 && w.agentsRunning == 0 && w.phase == rc::Phase::Work && rc::WorksOn(w) &&
+                  rc::Lingers(w, lateNow, 20000) && under && under->icon == rc::Icon::Shell &&
+                  rc::Painter::ButtonsOf(w, nullptr) == 0,
+              "background: a command run on past the turn keeps the card working, named in its headline, no Stop");
+        rc::Card old = rc::CardOf(v, ko, at, kT0 + 3000);
+        rc::Card stale = rc::CardOf(v, ko, kT0 + 2500 + rc::kTaskMaxMs);
+        rc::WorkOn(old);
+        rc::WorkOn(stale);
+        v.map.turnAborted = true;
+        rc::Card aborted = rc::CardOf(v, ko, at);
+        rc::WorkOn(aborted);
+        Check(
+            old.tasksRunning == 0 && old.phase == rc::Phase::Done && stale.tasksRunning == 0 &&
+                aborted.phase == rc::Phase::Stopped && !rc::WorksOn(aborted) && !rc::Lingers(aborted, lateNow, 20000),
+            "background: one from before this Claude Code, one past the longest run, or a stopped turn's: no work on");
     }
     // A subagent's request under the main session's id.
     si::SessionView asking = MainSession(false);

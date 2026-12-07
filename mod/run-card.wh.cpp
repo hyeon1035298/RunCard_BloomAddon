@@ -522,6 +522,14 @@ bool WaitingWord(const std::wstring& s) {
     return false;
 }
 
+// When the Claude Code that wrote the file started, in ms since 1970 (procStart is its FILETIME: 100 ns since 1601);
+// 0 when the file does not say.
+rc::Ms StartedMs(const Status& s) {
+    constexpr uint64_t kTicksPerMs = 10000, k1601To1970Ms = 11644473600000ull;
+    uint64_t ms = s.procStart / kTicksPerMs;
+    return ms > k1601To1970Ms ? rc::Ms(ms - k1601To1970Ms) : 0;
+}
+
 // The process is the one that wrote the file (its start time matches; a reused pid does not).
 bool StillRunning(DWORD pid, uint64_t procStart) {
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -1388,9 +1396,13 @@ void App::Update() {
                 continue;
             }
             const Status* st = StatusOf(v.id);
-            rc::Card c = rc::CardOf(v, ko, rc::Ms(now));
-            // Its subagents end with its Claude Code (gone, or no session file and nothing written for minutes).
-            if ((st && !st->alive) || (!st && now - double(v.lastActivity) > kOrphanMs)) c.agentsRunning = 0;
+            rc::Card c = rc::CardOf(v, ko, rc::Ms(now), st ? StartedMs(*st) : 0);
+            // Its subagents and background commands end with its Claude Code (gone, or no session file and nothing
+            // written for minutes).
+            if ((st && !st->alive) || (!st && now - double(v.lastActivity) > kOrphanMs)) {
+                c.agentsRunning = 0;
+                c.tasksRunning = 0;
+            }
             if (!c.turnEnd && st && !st->alive) {
                 // Claude Code is gone with the turn open: closed or killed.
                 c.phase = rc::Phase::Stopped;
@@ -1563,14 +1575,15 @@ std::string App::KeyOf(const Slot& s, rc::View view, double now) const {
          std::to_string(c.noteBad) + Narrow(c.draft) + "|" + Narrow(c.note);
     for (const rc::Step& st : c.steps)
         k += "|" + Narrow(st.done) + (st.endedAt ? std::to_string(*st.endedAt) : "r") + (st.sub ? "s" + std::to_string(st.subNo) : "");
-    k += "|kids" + std::to_string(c.kidsRunning) + "," + std::to_string(c.agentsRunning) + std::to_string(cfg_.subtasks) +
-         Narrow(c.subAsk);
-    // A clock that moves (the turn runs, or its subs work on) is part of the picture; a pill of the mark alone has none.
+    k += "|kids" + std::to_string(c.kidsRunning) + "," + std::to_string(c.agentsRunning) + "," +
+         std::to_string(c.tasksRunning) + std::to_string(cfg_.subtasks) + Narrow(c.subAsk);
+    // A clock that moves (the turn runs, or work goes on past it) is part of the picture; a pill of the mark alone has
+    // none.
     bool clockless = view == rc::View::Pill && cfg_.fold == Config::Fold::Icon;
-    if (!c.turnEnd || rc::SubsAtWork(c) > 0) {
+    if (!c.turnEnd || rc::WorksOn(c)) {
         if (!clockless) k += "|t" + std::to_string(int64_t(now / 1000));
-    }
-    else k += "|e" + std::to_string(std::max(*c.turnEnd, c.subsEnd));
+    } else
+        k += "|e" + std::to_string(std::max(*c.turnEnd, c.subsEnd));
     auto a = asks_.find(s.id);
     if (a != asks_.end()) {
         k += "|ask" + a->second.id + Narrow(a->second.sub) + "|p" + std::to_string(a->second.page);

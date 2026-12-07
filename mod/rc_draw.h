@@ -375,8 +375,8 @@ public:
             return L;
         }
         std::wstring headline = Headline(c, ask, phase);
-        // The clock runs while the turn or its subs work; then it says how long it all took.
-        std::wstring clock = Clock((!c.turnEnd || SubsAtWork(c) > 0 ? now : std::max(*c.turnEnd, c.subsEnd)) - c.turnStart);
+        // The clock runs while the turn or the work past it goes on; then it says how long it all took.
+        std::wstring clock = Clock((!c.turnEnd || WorksOn(c) ? now : std::max(*c.turnEnd, c.subsEnd)) - c.turnStart);
 
         // The pill, and the card's header: [mark] [icon] what is under way ............ 0:13
         // The card's header sits where the pill's does, so a pill opens into its card without a jump.
