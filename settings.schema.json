@@ -78,8 +78,64 @@
         {
           "key": "card.position",
           "type": "choice",
-          "default": "topRight",
+          "default": "awayFromTaskbar",
           "options": [
+            {
+              "value": "awayFromTaskbar",
+              "name": {
+                "ko": "작업표시줄 반대쪽 가운데",
+                "en": "Center opposite taskbar",
+                "ja": "タスクバーと反対側の中央",
+                "zh": "任务栏对面居中"
+              },
+              "easy": {
+                "picture": {
+                  "shapes": [
+                    {
+                      "box": [
+                        1,
+                        1,
+                        70,
+                        42
+                      ],
+                      "r": 4,
+                      "alpha": 0.05
+                    },
+                    {
+                      "box": [
+                        1,
+                        1,
+                        70,
+                        42
+                      ],
+                      "r": 4,
+                      "stroke": "ink",
+                      "alpha": 0.45
+                    },
+                    {
+                      "box": [
+                        2.5,
+                        37.5,
+                        67,
+                        3
+                      ],
+                      "r": 1.5,
+                      "stroke": "ink",
+                      "alpha": 0.45
+                    },
+                    {
+                      "box": [
+                        27,
+                        4.5,
+                        18,
+                        8
+                      ],
+                      "r": 2.5
+                    }
+                  ]
+                }
+              }
+            },
             {
               "value": "topLeft",
               "name": {

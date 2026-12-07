@@ -13,6 +13,8 @@
 // Source code is published under The GNU General Public License v3.0.
 // Third-party sources and licenses: THIRD_PARTY.md in the repository root.
 
+// Windhawk reads the readme and the settings below line by line (the settings as YAML): never rewrapped.
+// clang-format off
 // ==WindhawkModReadme==
 /*
 # Run Card
@@ -40,10 +42,11 @@ beside them, and use no tokens. At rest nothing moves or redraws.
     - display2: 2번
     - display3: 3번
     - display4: 4번
-  - position: topRight
+  - position: awayFromTaskbar
     $name: 자리
     $description: 카드가 놓이는 곳. 여러 개면 이 자리에서부터 차례로 쌓입니다
     $options:
+    - awayFromTaskbar: 작업표시줄 반대쪽 가운데
     - topLeft: 왼쪽 위
     - topCenter: 위 가운데
     - topRight: 오른쪽 위
@@ -105,6 +108,7 @@ beside them, and use no tokens. At rest nothing moves or redraws.
   $name: 모양
 */
 // ==/WindhawkModSettings==
+// clang-format on
 
 #include <windows.h>
 
@@ -361,7 +365,9 @@ Config ReadConfig() {
     Config c;
     std::wstring monitor = StringSetting(L"card.monitor");
     c.monitor = monitor.starts_with(L"display") ? std::clamp(_wtoi(monitor.c_str() + 7), 0, 16) : 0;
-    c.anchor = rc::AnchorOf(StringSetting(L"card.position"));
+    std::wstring position = StringSetting(L"card.position");
+    c.anchor = position == rc::kAwayFromTaskbar ? rc::AwayFrom(rc::TaskbarAtTop(rc::MonitorByNumber(c.monitor)))
+                                                : rc::AnchorOf(position);
     c.row = StringSetting(L"card.arrange") == L"row";
     c.margin = float(std::clamp(Wh_GetIntSetting(L"card.margin"), 0, 200));
     int size = _wtoi(StringSetting(L"card.size").c_str());

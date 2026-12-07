@@ -55,6 +55,20 @@ struct Size {
     float w = 0, h = 0;
 };
 
+// card.position = awayFromTaskbar: the centre across the monitor from its taskbar, so the cards and the taskbar never
+// share an edge. Read with the settings (ReadConfig), which come again when the taskbar moves (the work area changes).
+inline constexpr std::wstring_view kAwayFromTaskbar = L"awayFromTaskbar";
+
+// Whether a taskbar window (px) lies along the top of its monitor: a wide bar whose middle is above the monitor's.
+// Auto-hide moves the window mostly past the edge, which keeps its middle on the same side.
+inline bool TopEdge(RECT bar, RECT monitor) {
+    return bar.right - bar.left > bar.bottom - bar.top && bar.top + bar.bottom < monitor.top + monitor.bottom;
+}
+
+inline Anchor AwayFrom(bool taskbarAtTop) {
+    return taskbarAtTop ? Anchor::BottomCenter : Anchor::TopCenter;
+}
+
 // The cards' boxes in `area` (the monitor's work area, DIPs), in the order given.
 inline std::vector<Box> Stack(const std::vector<Size>& sizes, Anchor a, Box area, float margin, float gap) {
     std::vector<Box> out;
@@ -198,6 +212,25 @@ inline Box Clear(Lay lay, Box area, Box mon, float margin, float gap, const std:
         if (!changed) break;
     }
     return area;
+}
+
+// Whether `monitor`'s taskbar lies along its top, hidden or not: Shell_TrayWnd on the main monitor, the
+// Shell_SecondaryTrayWnd nearest it on another. No taskbar counts as the bottom.
+inline bool TaskbarAtTop(HMONITOR monitor) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(monitor, &mi)) return false;
+    HWND bar = nullptr;
+    if (mi.dwFlags & MONITORINFOF_PRIMARY)
+        bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    else
+        for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"Shell_SecondaryTrayWnd", nullptr));)
+            if (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == monitor) {
+                bar = w;
+                break;
+            }
+    RECT r{};
+    return bar && GetWindowRect(bar, &r) && TopEdge(r, mi.rcMonitor);
 }
 
 // The monitor with Windows' display number n (\\.\DISPLAYn), or the main monitor for 0 or a number not connected.

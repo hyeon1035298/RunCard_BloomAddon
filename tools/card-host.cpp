@@ -850,6 +850,17 @@ void PlaceChecks() {
     room = rc::Clear(lay(rc::Anchor::TopRight), area, mon, margin, gap, {side});
     boxes = rc::Stack(two, rc::Anchor::TopRight, room, margin, gap);
     Check(boxes[0].Right() == side.x - gap, "place: a stack moves left of an island along the right edge");
+    // card.position = awayFromTaskbar: the centre across the monitor from its taskbar, shown or auto-hidden
+    const RECT screen{0, 0, 2560, 1440};
+    Check(rc::TopEdge({0, 0, 2560, 56}, screen) && rc::TopEdge({0, -54, 2560, 2}, screen),
+          "away: a taskbar along the top, shown or hidden above it");
+    Check(!rc::TopEdge({0, 1384, 2560, 1440}, screen) && !rc::TopEdge({0, 1438, 2560, 1494}, screen),
+          "away: one along the bottom, shown or hidden below it");
+    Check(!rc::TopEdge({0, 0, 56, 1440}, screen), "away: one down a side is not at the top");
+    Check(rc::TopEdge({-1920, -1080, 0, -1024}, {-1920, -1080, 0, 0}),
+          "away: on a monitor left of and above the main one");
+    Check(rc::AwayFrom(true) == rc::Anchor::BottomCenter && rc::AwayFrom(false) == rc::Anchor::TopCenter,
+          "away: the bottom centre under a top taskbar, else the top centre");
 }
 
 // The cards in a row (card.arrange = row): from the place's corner inwards, tops or bottoms aligned, from the middle
