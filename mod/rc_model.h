@@ -793,13 +793,19 @@ inline bool WorksOn(const Card& c) {
     return SubsAtWork(c) > 0 || (c.tasksRunning > 0 && c.phase == Phase::Work);
 }
 
+// How far past `now` a finished turn's end may be before it counts as written under a clock that was ahead and has
+// since been set back (a PC that started hours fast until Windows synced its time).
+constexpr Ms kClockAheadMs = 60 * 1000;
+
 // Whether a card is still shown at `now`: its turn runs, work goes on past it, or it ended (the turn, its subs' last
-// steps, and `lastKid`: when a sub was last seen at work) less than `doneMs` ago.
+// steps, and `lastKid`: when a sub was last seen at work) less than `doneMs` ago. An end later than kClockAheadMs past
+// `now` is over already: the card goes at once instead of staying until the clock reaches that time.
 inline bool Lingers(const Card& c, Ms now, double doneMs, Ms lastKid = 0) {
     if (!c.turnEnd || WorksOn(c)) return true;
     Ms end = std::max(*c.turnEnd, lastKid);
     for (const Step& s : c.steps)
         if (s.sub && s.endedAt) end = std::max(end, *s.endedAt);
+    if (double(end) > double(now) + double(kClockAheadMs)) return false;
     return double(now) < double(end) + doneMs;
 }
 

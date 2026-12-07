@@ -434,6 +434,11 @@ void KinChecks(bool ko) {
     Check(!rc::Lingers(quiet, lateNow, 20000) && rc::Lingers(quiet, kT0 + 3000 + 5000, 20000) &&
               rc::Lingers(quiet, lateNow, 20000, lateNow - 1000),
           "linger: with no kid at work it goes doneSeconds after the turn (or after its kids were last seen)");
+    // Written while the PC's clock ran 9 hours fast, read once Windows set it back: the turn is over, the card goes.
+    Ms quietEnd = quiet.turnEnd.value_or(0);
+    Check(quiet.turnEnd && !rc::Lingers(quiet, quietEnd - 9 * 3600000, 20000) &&
+              rc::Lingers(quiet, quietEnd - 5000, 20000),
+          "linger: an end hours past now (a clock set back) is over; one a few seconds past now still lingers");
 
     // Its own subagents (a background agent, a workflow's) at work past the turn: the card works on, no Stop; one quiet
     // too long (killed: no end) does not keep it; once they end it says how long it all took. The board's record of
