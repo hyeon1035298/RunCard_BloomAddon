@@ -1,12 +1,14 @@
 // ==WindhawkMod==
 // @id              run-card
 // @name            Task Cards
-// @description     A live card for each running Claude Code session: what it does now, its steps, and its questions to answer
-// @version         0.2.0
+// @description     A live card for each running Claude Code session: what it does now, its steps, and its questions to
+// answer
+// @version         0.2.1
 // @author          Hyeon
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lgdi32 -ld2d1 -ld3d11 -ldwrite -ldwmapi -ldxgi -lole32 -loleaut32 -lruntimeobject -lshell32 -lshlwapi -luuid -lcoremessaging -lshcore -ladvapi32
+// @compilerOptions -lgdi32 -ld2d1 -ld3d11 -ldwrite -ldwmapi -ldxgi -lole32 -loleaut32 -lruntimeobject -lshell32
+// -lshlwapi -luuid -lcoremessaging -lshcore -ladvapi32
 // ==/WindhawkMod==
 
 // SPDX-License-Identifier: GPL-3.0-only
