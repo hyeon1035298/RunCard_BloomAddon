@@ -523,7 +523,7 @@ public:
         }
         for (auto it = sessions_.begin(); it != sessions_.end();) {
             Ms la = (*it)->state.lastActivity;
-            if (la < now - 4 * watchMs_ && now - (*it)->main.mtime > watchMs_) {
+            if (la < now - 4 * watchMs_ && now - (*it)->main.mtime > watchMs_ && !TurnOpen(**it, now)) {
                 it = sessions_.erase(it);
                 changed = true;
             } else {
@@ -905,9 +905,16 @@ public:
             if (e.status == Status::Run && !e.task.empty()) return true;
         return false;
     }
+    // A turn still open: one waiting on a permission prompt or a question writes nothing while it waits, so it stays
+    // however quiet, up to kOpenTurnMs (one left open by a Claude Code that was killed; its card ends it sooner).
+    static constexpr Ms kOpenTurnMs = 24 * 60 * 60 * 1000;
+    static bool TurnOpen(const Sess& sess, Ms now) {
+        auto const& b = sess.state.board;
+        return b.turnStartedAt && !b.turnEndedAt && sess.state.lastActivity >= now - kOpenTurnMs;
+    }
     static bool IsActive(const Sess& sess, Ms now, Ms activeMs) {
         Ms la = sess.state.lastActivity;
-        if (la >= now - activeMs) return true;
+        if (la >= now - activeMs || TurnOpen(sess, now)) return true;
         return la >= now - 4 * activeMs && HasOpenTask(sess);
     }
     // The next moment a session may leave the active set by time alone (0: none).
@@ -919,17 +926,22 @@ public:
         for (auto const& s : sessions_) {
             take(s->state.lastActivity + activeMs + 1);
             if (HasOpenTask(*s)) take(s->state.lastActivity + 4 * activeMs + 1);
+            if (TurnOpen(*s, now)) take(s->state.lastActivity + kOpenTurnMs + 1);
         }
         return next;
     }
 
-    // The active sessions, most recent first, at most kMaxSessions (prototype stateAt without the drawing).
+    // The active sessions, those with a turn open first (a quiet one waiting on an answer is not pushed out by ones
+    // that finished), then most recent first, at most kMaxSessions (prototype stateAt without the drawing).
     std::vector<Sess*> Active(Ms now, Ms activeMs) {
         std::vector<Sess*> out;
         for (auto& s : sessions_)
             if (IsActive(*s, now, activeMs)) out.push_back(s.get());
-        std::stable_sort(out.begin(), out.end(),
-                         [](Sess* a, Sess* b) { return a->state.lastActivity > b->state.lastActivity; });
+        std::stable_sort(out.begin(), out.end(), [now](Sess* a, Sess* b) {
+            bool oa = TurnOpen(*a, now), ob = TurnOpen(*b, now);
+            if (oa != ob) return oa;
+            return a->state.lastActivity > b->state.lastActivity;
+        });
         if (out.size() > size_t(kMaxSessions)) out.resize(size_t(kMaxSessions));
         return out;
     }

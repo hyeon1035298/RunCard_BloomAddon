@@ -1475,6 +1475,24 @@ void App::Update() {
         }
     for (const std::string& id : waiting) seen.erase(id);
     waiting_ = waiting.size();
+    // At most kMaxCards, kept here only (a card faded later while its session stayed here would come back in a new
+    // slot on the next update): past that the oldest that are over go first, then the oldest, one not shown yet being
+    // the newest.
+    while (seen.size() > size_t(kMaxCards)) {
+        auto age = [&](const std::string& id) {
+            Slot* s = Find(id);
+            return s ? s->order : UINT64_MAX;
+        };
+        auto over = [](const Seen& sn) {
+            return sn.card.phase == rc::Phase::Done || sn.card.phase == rc::Phase::Stopped;
+        };
+        auto drop = seen.begin();
+        for (auto it = std::next(seen.begin()); it != seen.end(); ++it) {
+            bool a = over(it->second), b = over(drop->second);
+            if (a != b ? a : age(it->first) < age(drop->first)) drop = it;
+        }
+        seen.erase(drop);
+    }
     // Bloom's requests for sessions no longer shown go back to Bloom.
     for (auto it = asks_.begin(); it != asks_.end();) {
         if (!seen.count(it->first)) {
@@ -1605,14 +1623,7 @@ void App::Layout() {
     for (auto& s : slots_)
         if (!s->gone) list.push_back(s.get());
     std::sort(list.begin(), list.end(), [](Slot* a, Slot* b) { return a->order < b->order; });
-    // At most kMaxCards; past that the oldest that are over go first, then the oldest.
-    while (int(list.size()) > kMaxCards) {
-        auto over = std::find_if(list.begin(), list.end(), [](Slot* s) {
-            return s->card.phase == rc::Phase::Done || s->card.phase == rc::Phase::Stopped;
-        });
-        FadeOut(**(over != list.end() ? over : list.begin()));
-        list.erase(over != list.end() ? over : list.begin());
-    }
+    // At most kMaxCards: Update keeps only that many.
     auto sizeOf = [&](Slot* s) {
         auto a = asks_.find(s->id);
         rc::Laid L = painter_->Run(nullptr, s->card, a != asks_.end() ? &a->second : nullptr,
@@ -1834,7 +1845,11 @@ void App::Draw(Slot& s, rc::View view, const rc::Size* measured, double at) {
         Wh_Log(L"paint failed");
     }
     hr = sdi->EndDraw();
-    if (DeviceLost(hr)) Recover();
+    if (DeviceLost(hr)) {
+        // Recover cleared every key: leave this one empty too so the card is drawn again on the new surface.
+        Recover();
+        return;
+    }
     s.drawn = view;
     s.key = KeyOf(s, view, now);
     s.sprite.Size({float(w), float(h)});
@@ -2213,7 +2228,6 @@ void App::Recover() {
     try {
         painter_->Reset();
         device_ = CreateDevice(d2d_.get(), d3d_);
-        graphics_.as<interop::ICompositorInterop>();
         com_ptr<IUnknown> unknown;
         winrt::Windows::UI::Composition::CompositionGraphicsDevice g{nullptr};
         check_hresult(comp_.as<interop::ICompositorInterop>()->CreateGraphicsDevice(device_.get(), winrt::put_abi(g)));
@@ -2282,6 +2296,9 @@ void App::OnLink(WPARAM what, std::string* line) {
     if (!line) return;
     wdj::JsonObject o{nullptr};
     if (!wdj::JsonObject::TryParse(Widen(*line), o)) return;
+    // An `ask` Bloom waits on an answer to (`shown` or `none`): one not understood is answered `none` all the same.
+    std::string askId;
+    bool answered = false;
     try {
         std::wstring t(o.GetNamedString(L"t", L""));
         // AskUserQuestion's questions as Bloom passes them on (its requests, a T3 session's question).
@@ -2305,6 +2322,7 @@ void App::OnLink(WPARAM what, std::string* line) {
         if (t == L"ask") {
             rc::Ask a;
             a.id = winrt::to_string(o.GetNamedString(L"id", L""));
+            askId = a.id;
             std::string session = winrt::to_string(o.GetNamedString(L"session", L""));
             a.tool = std::wstring(o.GetNamedString(L"tool", L""));
             a.body = std::wstring(o.GetNamedString(L"body", L""));
@@ -2323,6 +2341,7 @@ void App::OnLink(WPARAM what, std::string* line) {
                         painter_->Fits(a, g_korean) &&
                         painter_->AskH(s->card, a, look_, rc::Ms(Now()), g_korean) <= rc::Room(room_, Margin());
             link_.Send(std::string("{\"t\":\"") + (show ? "shown" : "none") + "\",\"id\":" + rc::JsonString(a.id) + "}");
+            answered = true;
             if (!show) return;
             asks_[card] = std::move(a);
             Update();
@@ -2384,6 +2403,7 @@ void App::OnLink(WPARAM what, std::string* line) {
         }
     } catch (...) {
         Wh_Log(L"a line from Bloom was not understood");
+        if (!askId.empty() && !answered) link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(askId) + "}");
     }
 }
 

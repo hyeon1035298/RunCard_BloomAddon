@@ -428,6 +428,11 @@ inline std::vector<Step> StepsOf(const si::Board& b, bool ko, bool subagents = t
     return out;
 }
 
+// How far past `now` a time read from a transcript (a finished turn's end, a step's) may be before it counts as written
+// under a clock that was ahead and has since been set back (a PC that started hours fast until Windows synced its
+// time).
+constexpr Ms kClockAheadMs = 60 * 1000;
+
 // The session's own subagents at work (Agent calls, workflow agents, background ones going on past the turn), from the
 // board's record of every live one (Board::live: not the 80 kept entries, nor the 12 the map shows): one in a tool call
 // that wrote within kAgentCallMs (a long build), else one that wrote in this turn within kAgentQuietMs (one killed
@@ -439,7 +444,8 @@ inline int AgentsAtWork(const si::Board& b, Ms now) {
     for (const auto& [id, l] : b.live) {
         bool calling = !l.calls.empty();
         if (!calling && l.last < *b.turnStartedAt) continue;
-        if (now && now - l.last >= (calling ? kAgentCallMs : kAgentQuietMs)) continue;
+        // A last line far ahead of `now` was written under a clock since set back: as quiet as can be.
+        if (now && (now - l.last >= (calling ? kAgentCallMs : kAgentQuietMs) || l.last > now + kClockAheadMs)) continue;
         n++;
     }
     return n;
@@ -454,7 +460,8 @@ inline int TasksAtWork(const si::Board& b, Ms since, Ms now) {
     int n = 0;
     for (const si::Entry& e : b.entries) {
         if (e.task.empty() || e.status != si::Status::Run || e.endedAt || KindOf(e.tool) == Icon::Agent) continue;
-        if (e.startedAt < since || (now && now - e.startedAt >= kTaskMaxMs)) continue;
+        if (e.startedAt < since || (now && (now - e.startedAt >= kTaskMaxMs || e.startedAt > now + kClockAheadMs)))
+            continue;
         n++;
     }
     return n;
@@ -792,10 +799,6 @@ inline void WorkOn(Card& c) {
 inline bool WorksOn(const Card& c) {
     return SubsAtWork(c) > 0 || (c.tasksRunning > 0 && c.phase == Phase::Work);
 }
-
-// How far past `now` a finished turn's end may be before it counts as written under a clock that was ahead and has
-// since been set back (a PC that started hours fast until Windows synced its time).
-constexpr Ms kClockAheadMs = 60 * 1000;
 
 // Whether a card is still shown at `now`: its turn runs, work goes on past it, or it ended (the turn, its subs' last
 // steps, and `lastKid`: when a sub was last seen at work) less than `doneMs` ago. An end later than kClockAheadMs past
