@@ -890,9 +890,12 @@ inline void OnUser(Session& s, json::Val line, const std::string& loop, const st
     }
     Scalar origin = ScalarOf(line["origin"]["kind"]);
     if (origin.Is("task-notification") || lotmap::StartsWith(head, L"<task-notification>")) {
-        // A background task reporting back is no message of the person's.
+        // A background task reporting back is no message of the person's. Claude works on it, so a turn that ended
+        // is open again from its own start until the next final answer ends it.
         s.stepIndex[""] = 0;
         s.turnOpen = true;
+        s.board.turnEndedAt.reset();
+        s.board.turnAborted = false;
         auto notice = lotmap::TaskNotice(text);
         if (notice && notice->status) Settle(s, notice->id, *notice->status, now);
         return;

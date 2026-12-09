@@ -274,6 +274,45 @@ void BoardLiveChecks() {
               "board tasks: a background command runs on past its answer, a TaskStop's answer ends it");
     }
 
+    // The turn ends, a background command's notification comes, Claude calls a tool on it and answers: from the
+    // notification to that answer the card works again, its turn still from the first prompt.
+    {
+        sb::Session t = sb::CreateSession("bg");
+        auto apply = [&](const char* text) {
+            si::json::Doc d;
+            d.Parse(text);
+            sb::ApplyLine(t, d.Root(), std::nullopt);
+            sb::EndChunk(t, std::nullopt);
+        };
+        auto card = [&](Ms now) { return rc::CardOf(sb::ViewOf(t), false, now); };
+        Ms asked = sb::ParseTime("2026-11-23T10:00:00.000Z").value_or(0);
+        apply(
+            R"({"type":"user","timestamp":"2026-11-23T10:00:00.000Z","message":{"role":"user","content":"Build it"}})");
+        apply(
+            R"({"type":"assistant","timestamp":"2026-11-23T10:00:01.000Z","requestId":"r1","message":{"model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"make","run_in_background":true}}],"stop_reason":"tool_use"}})");
+        apply(
+            R"({"type":"user","timestamp":"2026-11-23T10:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"started"}]},"toolUseResult":{"backgroundTaskId":"bg1"}})");
+        apply(
+            R"({"type":"assistant","timestamp":"2026-11-23T10:00:03.000Z","requestId":"r2","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"Building."}],"stop_reason":"end_turn"}})");
+        bool ended = t.board.turnEndedAt == asked + 3000;
+        apply(
+            R"({"type":"user","timestamp":"2026-11-23T10:01:30.000Z","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n</task-notification>"}})");
+        rc::Card told = card(asked + 91000);
+        apply(
+            R"({"type":"assistant","timestamp":"2026-11-23T10:01:31.000Z","requestId":"r3","message":{"model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu2","name":"Read","input":{"file_path":"build.log"}}],"stop_reason":"tool_use"}})");
+        apply(
+            R"({"type":"user","timestamp":"2026-11-23T10:01:32.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu2","content":"ok"}]}})");
+        rc::Card reading = card(asked + 92000);
+        apply(
+            R"({"type":"assistant","timestamp":"2026-11-23T10:01:35.000Z","requestId":"r4","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"Built."}],"stop_reason":"end_turn"}})");
+        rc::Card done = card(asked + 96000);
+        Check(ended && told.phase == rc::Phase::Work && told.tasksRunning == 0 && !told.turnEnd &&
+                  told.turnStart == asked && rc::Lingers(told, asked + 91000 + 60000, 20000) &&
+                  reading.phase == rc::Phase::Work && done.phase == rc::Phase::Done && done.turnStart == asked &&
+                  done.turnEnd == asked + 95000 && done.steps.size() == 2,
+              "board tasks: a notification after the turn works again until the next answer, from the first prompt");
+    }
+
     // A question the session waits on stays among the kept entries however much work comes after it.
     sb::Session q;
     si::board::Start ask = sb::MakeStart(si::Station::You, L"Question", si::From::Core);
