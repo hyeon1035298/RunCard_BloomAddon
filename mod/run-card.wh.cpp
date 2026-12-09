@@ -1728,9 +1728,13 @@ void App::Layout() {
                 s.clipTo = {b.w, b.h};
             }
         }
-        // Measured above as it is wanted (a folding card is drawn as a card: measured again).
+        // Measured above as it is wanted (a folding card is drawn as a card: measured again). Away for a fullscreen
+        // app, nothing is drawn: each card is drawn as it is when they show again (CheckFullscreen lays them out).
         bool asMeasured = view == (s.wantOpen ? rc::View::Card : rc::View::Pill);
-        if (resized || KeyOf(s, view, now) != s.key) Draw(s, view, asMeasured ? &sizes[i] : nullptr, now);
+        if (hidden_)
+            s.key.clear();
+        else if (resized || KeyOf(s, view, now) != s.key)
+            Draw(s, view, asMeasured ? &sizes[i] : nullptr, now);
         bool newPlace = !s.placed || s.box.x != b.x || s.box.y != b.y || s.box.w != b.w || s.box.h != b.h;
         moved = moved || newPlace;
         s.from = s.placed && newPlace ? s.box : b;
@@ -3070,6 +3074,8 @@ void App::CheckFullscreen() {
         for (auto& [session, a] : asks_)
             if (!a.inRow) link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(a.id) + "}");
         asks_.clear();
+    } else {
+        Layout();  // nothing was drawn while they were away (Layout): every card drawn as it is now
     }
     for (auto& s : slots_) {
         Spin(*s, !full && !s->gone && s->card.phase == rc::Phase::Work);
