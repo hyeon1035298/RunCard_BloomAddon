@@ -243,14 +243,6 @@ bool Animations() {
     return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0) || on;
 }
 
-std::wstring KnownFolder(REFKNOWNFOLDERID id) {
-    PWSTR path = nullptr;
-    std::wstring out;
-    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &path))) out = path;
-    CoTaskMemFree(path);
-    return out;
-}
-
 HINSTANCE ModuleInstance() {
     HMODULE module = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -461,30 +453,16 @@ winrt::Windows::UI::Color WinColor(uint32_t argb) {
 // ============================================================================
 // Claude Code's folders: each settings folder with transcripts (projects\) and status files (sessions\)
 // ============================================================================
-// ~/.claude, any ~/.claude-<name> (programs that start Claude Code with a CLAUDE_CONFIG_DIR of their own), and
-// Bloom's account folders. RUN_CARD_ROOT (the test program) names one projects folder instead.
+// The folders the reader's own list has (si::store::DefaultRoots: each CLAUDE_CONFIG_DIR entry, ~/.claude, any
+// ~/.claude-<name> (programs that start Claude Code with a CLAUDE_CONFIG_DIR of their own), and Bloom's account
+// folders), those whose projects folder is there. RUN_CARD_ROOT (the test program) names one projects folder instead.
 
 std::vector<std::wstring> ConfigFolders() {
     std::vector<std::wstring> out;
     std::wstring test = Env(L"RUN_CARD_ROOT");
     if (!test.empty()) return {test};
-    std::wstring home = KnownFolder(FOLDERID_Profile);
-    auto add = [&](const std::wstring& dir) {
-        if (IsDir(dir + L"\\projects") && std::find(out.begin(), out.end(), dir) == out.end()) out.push_back(dir);
-    };
-    add(home + L"\\.claude");
-    auto each = [&](const std::wstring& pattern, const std::wstring& parent) {
-        WIN32_FIND_DATAW fd;
-        HANDLE f = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr, 0);
-        if (f == INVALID_HANDLE_VALUE) return;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) add(parent + L"\\" + fd.cFileName);
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
-    };
-    each(home + L"\\.claude-*", home);
-    std::wstring accounts = KnownFolder(FOLDERID_LocalAppData) + L"\\Bloom\\accounts";
-    each(accounts + L"\\claude-*", accounts);
+    for (const std::wstring& projects : si::store::DefaultRoots())
+        if (IsDir(projects)) out.push_back(projects.substr(0, projects.rfind(L'\\')));
     return out;
 }
 
