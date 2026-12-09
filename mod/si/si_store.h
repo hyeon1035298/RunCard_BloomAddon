@@ -516,8 +516,9 @@ public:
                 std::string id = lotmap::Narrow(std::wstring_view(name).substr(0, name.size() - 6));
                 if (Find(id) != nullptr) continue;
                 // A quiet main file can still belong to a working session: its subagents and workflow agents write
-                // elsewhere.
-                if (now - written > watchMs_ && !(quietSubs && SubsActive(root, dir, id, now))) continue;
+                // elsewhere. One quiet for longer than a turn is kept open (kOpenTurnMs) is not looked into.
+                bool recent = now - written <= kOpenTurnMs;
+                if (now - written > watchMs_ && !(quietSubs && recent && SubsActive(root, dir, id, now))) continue;
                 if (Load(root, dir, id, folder + L"\\" + name, now)) changed = true;
             }
         }
