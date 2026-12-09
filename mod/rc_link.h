@@ -121,8 +121,26 @@ private:
     std::mutex write_;
 
     static DWORD WINAPI Main(void* self) {
-        static_cast<Link*>(self)->Run();
+        auto* link = static_cast<Link*>(self);
+        try {
+            link->Run();
+        } catch (...) {
+            // Nothing crosses the thread's edge (explorer would end): the line ends here, as when the pipe breaks.
+            link->Drop();
+        }
         return 0;
+    }
+
+    // The connection let go after the thread failed: no more writes to it, and the window told it is down.
+    void Drop() noexcept {
+        HANDLE pipe = nullptr;
+        try {
+            std::lock_guard<std::mutex> hold(write_);
+            pipe = pipe_.exchange(nullptr);
+        } catch (...) {
+        }
+        if (pipe) CloseHandle(pipe);
+        if (up_.exchange(false)) Post(kDown);
     }
 
     // A piece of this process's token (TokenUser, TokenOwner) in a buffer of its own; empty when it can't be read.
