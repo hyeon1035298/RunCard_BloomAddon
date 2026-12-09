@@ -117,7 +117,8 @@ struct SessionView {
     Ms lastActivity = 0;
     int agents = 0;  // subagents at work
     // The board the map is drawn from: lot-map's board with lines that were read late moved to when they
-    // were read (prototype displayBoard), so their pulses are seen.
+    // were read (prototype displayBoard), so their pulses are seen. For a caller that draws no map
+    // (ReaderOptions::drawsMap false), the board as its lines' own times have it.
     Board map;
     // Changes whenever `map` does; the same value means the same board.
     uint64_t mapVersion = 0;

@@ -1241,6 +1241,7 @@ void App::StartReaders() {
         f.dir = dirs[i];
         f.reader = std::make_unique<si::Reader>();
         si::ReaderOptions ro;
+        ro.drawsMap = false;  // the cards go by the lines' own times and draw no lot map
         ro.root = Env(L"RUN_CARD_ROOT").empty() ? f.dir + L"\\projects" : f.dir;
         HWND hwnd = hwnd_;
         WPARAM index = i;

@@ -1134,7 +1134,8 @@ inline std::wstring LastSegment(std::string_view p) {
 // then shows no title). The prototype falls back to the projects subfolder's name, which
 // is the whole cwd with its separators turned into '-' ("C--Users-<name>-..."), and even its last '-' part is only a
 // guess at the folder's name that can be the user's own name (a session in the home folder).
-inline SessionView ViewOf(Session& s) {
+// `drawsMap` false (ReaderOptions::drawsMap): `map` is the board as read, and the rows and the line of now stay empty.
+inline SessionView ViewOf(Session& s, bool drawsMap = true) {
     SessionView v;
     v.id = s.id;
     std::wstring project = s.cwd ? LastSegment(*s.cwd) : std::wstring();
@@ -1145,6 +1146,10 @@ inline SessionView ViewOf(Session& s) {
     if (s.board.context) v.context = lotmap::JsRound(*s.board.context * 10) / 10;
     v.lastActivity = s.lastActivity;
     v.agents = int(s.board.agents.size());
+    if (!drawsMap) {
+        v.map = s.board;
+        return v;
+    }
     v.map = DisplayBoard(s);
     lotmap::NowParts(s.board, v.nowLeft, v.nowRight);
     v.rows = RowsOf(s.board);

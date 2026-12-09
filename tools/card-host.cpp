@@ -313,6 +313,22 @@ void BoardLiveChecks() {
               "board tasks: a notification after the turn works again until the next answer, from the first prompt");
     }
 
+    // A command's call and answer read seconds late: the map replays them when read (0.8 s at most); a view for a
+    // caller that draws no map keeps their own times (3.2 s) and makes no rows.
+    {
+        sb::Session r;
+        sb::SetArrival(r, kT0 + 5000);
+        si::board::Start st = sb::MakeStart(si::Station::Shell, L"make");
+        st.tool = "Bash";
+        std::string id = sb::Begin(r, st, kT0);
+        sb::Finish(r, id, si::Status::Ok, kT0 + 3200);
+        si::SessionView shown = sb::ViewOf(r), read = sb::ViewOf(r, false);
+        const si::Entry &m = shown.map.entries.back(), &b = read.map.entries.back();
+        Check(m.startedAt == kT0 + 5000 && m.endedAt == kT0 + 5000 + sb::kReplayMaxMs && !shown.rows.empty() &&
+                  b.startedAt == kT0 && b.endedAt == kT0 + 3200 && read.rows.empty() && read.nowLeft.empty(),
+              "board view: lines read late are replayed for the map; with no map drawn they keep their own times");
+    }
+
     // A question the session waits on stays among the kept entries however much work comes after it.
     sb::Session q;
     si::board::Start ask = sb::MakeStart(si::Station::You, L"Question", si::From::Core);

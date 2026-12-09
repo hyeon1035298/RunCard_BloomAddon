@@ -946,9 +946,9 @@ public:
         if (out.size() > size_t(kMaxSessions)) out.resize(size_t(kMaxSessions));
         return out;
     }
-    std::vector<SessionView> StateAt(Ms now, Ms activeMs) {
+    std::vector<SessionView> StateAt(Ms now, Ms activeMs, bool drawsMap = true) {
         std::vector<SessionView> views;
-        for (Sess* s : Active(now, activeMs)) views.push_back(board::ViewOf(s->state));
+        for (Sess* s : Active(now, activeMs)) views.push_back(board::ViewOf(s->state, drawsMap));
         return views;
     }
 
@@ -1238,6 +1238,9 @@ inline std::wstring SettingsPathFor(std::wstring root) {
 struct ReaderOptions {
     std::wstring root;      // one ...\.claude\projects; empty = every Claude config folder (store::DefaultRoots)
     int hideAfter = 15;     // minutes a quiet session stays (1..1440), prototype `--active` / `hideAfter`
+    // The caller draws the lot map. False: each view's `map` is the board as its lines' own times have it (no live
+    // replay), and the map's own parts (rows, the line of now, mapVersion) are left empty.
+    bool drawsMap = true;
     // Tests only: runs on the worker at the start of every pass (false) and while the store is built again after a
     // pass failed (true); what it throws is what the worker meets there.
     std::function<void(bool rebuilding)> fault = nullptr;
@@ -1569,18 +1572,21 @@ private:
               std::unordered_map<std::string, Version>& versions, uint64_t& nextVersion, uint64_t& expiryAt) {
         Ms now = store::WallMs();
         Ms activeMs = Ms(hide) * 60000;
-        std::vector<SessionView> views = st.StateAt(now, activeMs);
-        std::unordered_map<std::string, Version> kept;
-        for (auto& v : views) {
-            auto old = versions.find(v.id);
-            if (old != versions.end() && board::SameBoard(old->second.map, v.map)) {
-                v.mapVersion = old->second.version;
-            } else {
-                v.mapVersion = nextVersion++;
+        std::vector<SessionView> views = st.StateAt(now, activeMs, options_.drawsMap);
+        // mapVersion follows the map's redraws; with no map drawn it stays 0 and no board is kept for it.
+        if (options_.drawsMap) {
+            std::unordered_map<std::string, Version> kept;
+            for (auto& v : views) {
+                auto old = versions.find(v.id);
+                if (old != versions.end() && board::SameBoard(old->second.map, v.map)) {
+                    v.mapVersion = old->second.version;
+                } else {
+                    v.mapVersion = nextVersion++;
+                }
+                kept[v.id] = Version{v.map, v.mapVersion};
             }
-            kept[v.id] = Version{v.map, v.mapVersion};
+            versions.swap(kept);
         }
-        versions.swap(kept);
         // Session by session in order, so a new order is a change (the ids differ) though lastActivity is not
         // compared.
         bool same = sentAny && sent.size() == views.size();
