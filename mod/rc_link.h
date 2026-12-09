@@ -79,12 +79,13 @@ public:
     bool Up() const { return up_; }
     DWORD BloomPid() const { return bloomPid_; }
 
-    // Sends one line (a newline is added); false when there is no line to Bloom or the write did not go through.
+    // Sends one line (a newline is added); false when there is no line to Bloom, a write on it failed already (it is
+    // ending), or the write did not go through.
     // On explorer's UI thread: waits at most kWriteMs (Bloom reads all the time, so a write normally goes at once).
     bool Send(const std::string& line) {
         std::lock_guard<std::mutex> hold(write_);
         HANDLE pipe = pipe_.load();
-        if (!pipe) return false;
+        if (!pipe || broken_) return false;
         std::string out = line + "\n";
         OVERLAPPED ov{};
         ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
