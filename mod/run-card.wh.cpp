@@ -644,6 +644,10 @@ constexpr double kCanAgainMs[] = {2000, 10000};
 // the question up a moment after the transcript says the session waits.
 constexpr double kQuestionAgainMs[] = {1500, 5000, 15000};
 constexpr int kRescanTicks = 300;  // the Claude folders are looked for again every five minutes (in ticks of kTickMs)
+// A folder whose reader ended by itself (it does only when even starting over failed, memory running out) is read anew
+// this much later (kReaderTimer), that folder alone.
+constexpr UINT_PTR kReaderTimer = 7;
+constexpr UINT kReaderAgainMs = 10000;
 // Bloom's `kin` (a session's parent and sub-sessions in T3 Code): asked when a card comes and this often while it is
 // there; a new card waits this long for the answer (a sub-session's gets none of its own), once Bloom answers `kin`.
 constexpr double kKinEveryMs = 3000;
@@ -851,6 +855,8 @@ private:
     void PlaceUnder();
     rc::Box Covered(const Slot& s, bool moving) const;
     void StartReaders();
+    void StartReader(Folder& f, size_t index);
+    void RestartReaders();
     void StopReaders();
     void ReadStatus();
     const Status* StatusOf(const std::string& session) const;
@@ -1222,18 +1228,34 @@ void App::StartReaders() {
     for (size_t i = 0; i < dirs.size(); i++) {
         Folder f;
         f.dir = dirs[i];
-        f.reader = std::make_unique<si::Reader>();
-        si::ReaderOptions ro;
-        ro.drawsMap = false;  // the cards go by the lines' own times and draw no lot map
-        ro.root = Env(L"RUN_CARD_ROOT").empty() ? f.dir + L"\\projects" : f.dir;
-        HWND hwnd = hwnd_;
-        WPARAM index = i;
-        bool ok = f.reader->Start(ro, [hwnd, index](std::shared_ptr<const si::Snapshot> s) {
-            auto* box = new std::shared_ptr<const si::Snapshot>(std::move(s));
-            if (!PostMessageW(hwnd, kSnapshotMsg, index, reinterpret_cast<LPARAM>(box))) delete box;
-        });
-        if (!ok) Wh_Log(L"reader not started for a folder");
+        StartReader(f, i);
         folders_.push_back(std::move(f));
+    }
+}
+
+// A folder's reader (a reader it had before goes, its thread ended), its snapshots posted to the window under the
+// folder's index.
+void App::StartReader(Folder& f, size_t index) {
+    f.reader = std::make_unique<si::Reader>();
+    si::ReaderOptions ro;
+    ro.drawsMap = false;  // the cards go by the lines' own times and draw no lot map
+    ro.root = Env(L"RUN_CARD_ROOT").empty() ? f.dir + L"\\projects" : f.dir;
+    HWND hwnd = hwnd_;
+    bool ok = f.reader->Start(ro, [hwnd, index](std::shared_ptr<const si::Snapshot> s) {
+        auto* box = new std::shared_ptr<const si::Snapshot>(std::move(s));
+        if (!PostMessageW(hwnd, kSnapshotMsg, index, reinterpret_cast<LPARAM>(box))) delete box;
+    });
+    if (!ok) Wh_Log(L"reader not started for a folder");
+}
+
+// Each folder whose reader ended by itself (its last snapshot says `stopped`: OnSnapshot) read anew, as at the start;
+// the others go on as they are.
+void App::RestartReaders() {
+    for (size_t i = 0; i < folders_.size(); i++) {
+        Folder& f = folders_[i];
+        if (!f.snap || !f.snap->stopped) continue;
+        f.snap = nullptr;
+        StartReader(f, i);
     }
 }
 
@@ -2245,6 +2267,11 @@ void App::Recover() {
 
 void App::OnSnapshot(size_t folder, std::shared_ptr<const si::Snapshot> s) {
     if (folder >= folders_.size()) return;
+    if (s && s->stopped) {
+        // Its reader met what it could not get past and ended: the folder is read anew a while later (RestartReaders).
+        Wh_Log(L"a folder's reader ended: read again in %u s", kReaderAgainMs / 1000);
+        SetTimer(hwnd_, kReaderTimer, kReaderAgainMs, nullptr);
+    }
     folders_[folder].snap = std::move(s);
     CatchUp();
     Update();
@@ -3170,6 +3197,9 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 } else if (wParam == kPageTimer) {
                     KillTimer(hwnd, kPageTimer);
                     self->PageTurn();
+                } else if (wParam == kReaderTimer) {
+                    KillTimer(hwnd, kReaderTimer);
+                    self->RestartReaders();
                 }
                 return 0;
             case kSnapshotMsg: {
