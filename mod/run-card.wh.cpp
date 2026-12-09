@@ -461,8 +461,16 @@ std::vector<std::wstring> ConfigFolders() {
     std::vector<std::wstring> out;
     std::wstring test = Env(L"RUN_CARD_ROOT");
     if (!test.empty()) return {test};
-    for (const std::wstring& projects : si::store::DefaultRoots())
-        if (IsDir(projects)) out.push_back(projects.substr(0, projects.rfind(L'\\')));
+    for (const std::wstring& projects : si::store::DefaultRoots()) {
+        if (!IsDir(projects)) continue;
+        // CLAUDE_CONFIG_DIR may name with forward slashes a folder the list also finds by itself: read once.
+        std::wstring dir = projects.substr(0, projects.rfind(L'\\'));
+        for (auto& ch : dir)
+            if (ch == L'/') ch = L'\\';
+        bool listed = false;
+        for (const std::wstring& o : out) listed = listed || _wcsicmp(o.c_str(), dir.c_str()) == 0;
+        if (!listed) out.push_back(std::move(dir));
+    }
     return out;
 }
 
