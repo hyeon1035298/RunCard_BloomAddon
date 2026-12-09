@@ -313,6 +313,40 @@ void BoardLiveChecks() {
               "board tasks: a notification after the turn works again until the next answer, from the first prompt");
     }
 
+    // The same notification recorded only in the transcript gets no model turn: the card stays done from the earlier
+    // end and goes when the finished card's time is up.
+    {
+        sb::Session t = sb::CreateSession("bg");
+        auto apply = [&](const char* text) {
+            si::json::Doc d;
+            d.Parse(text);
+            sb::ApplyLine(t, d.Root(), std::nullopt);
+            sb::EndChunk(t, std::nullopt);
+        };
+        auto card = [&](Ms now) {
+            rc::Card c = rc::CardOf(sb::ViewOf(t), false, now);
+            rc::WorkOn(c);
+            return c;
+        };
+        Ms asked = sb::ParseTime("2026-11-23T10:00:00.000Z").value_or(0);
+        apply(
+            R"({"type":"user","timestamp":"2026-11-23T10:00:00.000Z","message":{"role":"user","content":"Build it"}})");
+        apply(
+            R"({"type":"assistant","timestamp":"2026-11-23T10:00:01.000Z","requestId":"r1","message":{"model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"make","run_in_background":true}}],"stop_reason":"tool_use"}})");
+        apply(
+            R"({"type":"user","timestamp":"2026-11-23T10:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"started"}]},"toolUseResult":{"backgroundTaskId":"bg1"}})");
+        apply(
+            R"({"type":"assistant","timestamp":"2026-11-23T10:00:03.000Z","requestId":"r2","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"Building."}],"stop_reason":"end_turn"}})");
+        apply(
+            R"({"type":"user","timestamp":"2026-11-23T10:00:10.000Z","origin":{"kind":"task-notification"},"queueTranscriptOnly":true,"message":{"role":"user","content":"<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n</task-notification>"}})");
+        rc::Card told = card(asked + 10000);
+        rc::Card later = card(asked + 24000);
+        Check(told.phase == rc::Phase::Done && told.tasksRunning == 0 && told.turnEnd == asked + 3000 &&
+                  told.turnStart == asked && rc::Lingers(told, asked + 10000, 20000) &&
+                  later.phase == rc::Phase::Done && !rc::Lingers(later, asked + 24000, 20000),
+              "board tasks: a notification only recorded in the transcript leaves the turn done, gone after its time");
+    }
+
     // A command's call and answer read seconds late: the map replays them when read (0.8 s at most); a view for a
     // caller that draws no map keeps their own times (3.2 s) and makes no rows.
     {

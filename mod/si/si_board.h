@@ -890,12 +890,15 @@ inline void OnUser(Session& s, json::Val line, const std::string& loop, const st
     }
     Scalar origin = ScalarOf(line["origin"]["kind"]);
     if (origin.Is("task-notification") || lotmap::StartsWith(head, L"<task-notification>")) {
-        // A background task reporting back is no message of the person's. Claude works on it, so a turn that ended
-        // is open again from its own start until the next final answer ends it.
+        // A background task reporting back is no message of the person's. Claude works on one it is sent, so a turn
+        // that ended is open again from its own start until the next final answer ends it; one only recorded in the
+        // transcript (queueTranscriptOnly) gets no model turn and leaves the ended turn as it was.
         s.stepIndex[""] = 0;
         s.turnOpen = true;
-        s.board.turnEndedAt.reset();
-        s.board.turnAborted = false;
+        if (!line["queueTranscriptOnly"].IsTrue()) {
+            s.board.turnEndedAt.reset();
+            s.board.turnAborted = false;
+        }
         auto notice = lotmap::TaskNotice(text);
         if (notice && notice->status) Settle(s, notice->id, *notice->status, now);
         return;
@@ -914,7 +917,9 @@ inline void OnUser(Session& s, json::Val line, const std::string& loop, const st
 }
 
 // What one main-loop line, taken on its own, does to the turn by the rules of OnUser and CompleteIfEnded: a prompt
-// that begins it, an interrupt or a final answer that ends it, or neither. Keep it in step with those two.
+// that begins it, an interrupt or a final answer that ends it, or neither. Keep it in step with those two. A task
+// notice that opens an ended turn again is neither, so the prompt of a turn opened again that way is not looked for
+// past its earlier end.
 enum class TurnEdge { None, Start, End };
 inline TurnEdge TurnEdgeOf(json::Val line) {
     if (!line.IsObjectLike()) return TurnEdge::None;
