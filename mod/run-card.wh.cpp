@@ -1072,7 +1072,12 @@ void App::Stop() {
         graphics_ = nullptr;
         comp_ = nullptr;
     });
-    if (edit_) DestroyWindow(edit_);
+    if (edit_) {
+        // The edit box's own procedure back first: g_app is gone by now, so EditProc would pass its last messages
+        // (WM_NCDESTROY among them) by it and the box would never free what it holds.
+        if (editProc_) SetWindowLongPtrW(edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(editProc_));
+        DestroyWindow(edit_);
+    }
     edit_ = nullptr;
     if (hwnd_) {
         g_window = nullptr;
