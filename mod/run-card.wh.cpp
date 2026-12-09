@@ -1465,18 +1465,22 @@ void App::Update() {
             // card.subtasks off: the main session's steps only (after Lingers, which goes by the subs' last steps too).
             if (!cfg_.subtasks) rc::HideSubs(c);
             kinFor.push_back(v.id);
-            // A new card waits a moment for Bloom to say whether the session is a sub-session (then it gets none).
-            if (!slot && link_.Up() && kinHeard_ && !kin_.count(v.id)) {
+            // A new card waits a moment for Bloom to say whether the session is a sub-session (then it gets none); a
+            // terminal's Claude Code is no T3 Code thread, and is not asked (below).
+            if (!slot && link_.Up() && kinHeard_ && !kin_.count(v.id) && !(st && st->cli)) {
                 auto asked = kinAsked_.find(v.id);
                 if (asked == kinAsked_.end() || tick - asked->second < kKinWaitMs) waiting.insert(v.id);
             }
             seen[v.id] = {std::move(c), st ? st->pid : 0, std::move(subAsker), std::move(subWho)};
         }
     }
-    // Bloom is asked `kin` of each card's session (and its sub-sessions) when it comes, then every few seconds.
+    // Bloom is asked `kin` of each card's session (and its sub-sessions) when it comes, then every few seconds; not of
+    // a terminal's Claude Code (its status file's entrypoint "cli"), which no T3 Code thread is: Bloom would look for
+    // it in T3 Code's state at every ask and never find it.
     if (link_.Up())
         for (const std::string& id : kinFor) {
             if (id.empty() || !ids.count(id)) continue;
+            if (const Status* st = StatusOf(id); st && st->cli) continue;
             auto at = kinAsked_.find(id);
             if (at != kinAsked_.end() && tick - at->second < kKinEveryMs) continue;
             if (link_.Send(rc::SessionLine("kin", id))) kinAsked_[id] = tick;
