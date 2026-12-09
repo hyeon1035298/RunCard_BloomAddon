@@ -644,6 +644,9 @@ constexpr double kCanAgainMs[] = {2000, 10000};
 // the question up a moment after the transcript says the session waits.
 constexpr double kQuestionAgainMs[] = {1500, 5000, 15000};
 constexpr int kRescanTicks = 300;  // the Claude folders are looked for again every five minutes (in ticks of kTickMs)
+// With no session in any folder's snapshot either, only a snapshot can bring a card: the tick slows further, to the
+// folders' own look, and that snapshot catches up first (CatchUp).
+constexpr UINT kEmptyTickMs = kRescanTicks * kTickMs;
 // A folder whose reader ended by itself (it does only when even starting over failed, memory running out) is read anew
 // this much later (kReaderTimer), that folder alone.
 constexpr UINT_PTR kReaderTimer = 7;
@@ -770,6 +773,7 @@ private:
     uint64_t arrivals_ = 0;
     double statusAt_ = 0, rescanAt_ = 0, tickAt_ = 0;  // when the tick last read the status files, the folders, all (Tick)
     bool idle_ = false;        // no card and none waiting: the tick is kIdleTickMs (Pace)
+    bool empty_ = false;       // ... and no session in any snapshot: kEmptyTickMs
     size_t waiting_ = 0;       // new cards waiting for Bloom's `kin` at the last Update
     bool edgeTimer_ = false;   // kEdgeTimer runs: only while cards are shown
     bool hidden_ = false;
@@ -3123,12 +3127,16 @@ void App::CatchUp() {
     if (idle_ && Tick() - tickAt_ >= kTickMs) TickBody(false);
 }
 
-// The tick at kTickMs while a card is shown or waits to come (its clock, its wait for Bloom's `kin`), else kIdleTickMs.
+// The tick at kTickMs while a card is shown or waits to come (its clock, its wait for Bloom's `kin`), else kIdleTickMs,
+// or kEmptyTickMs while no folder's snapshot has a session at all (OnSnapshot's Update brings it back).
 void App::Pace() {
     bool idle = slots_.empty() && waiting_ == 0;
-    if (idle == idle_ || !hwnd_) return;
+    bool empty = idle && std::all_of(folders_.begin(), folders_.end(),
+                                     [](const Folder& f) { return !f.snap || f.snap->sessions.empty(); });
+    if ((idle == idle_ && empty == empty_) || !hwnd_) return;
     idle_ = idle;
-    SetTimer(hwnd_, kTickTimer, idle ? kIdleTickMs : kTickMs, nullptr);
+    empty_ = empty;
+    SetTimer(hwnd_, kTickTimer, empty ? kEmptyTickMs : idle ? kIdleTickMs : kTickMs, nullptr);
 }
 
 void App::EdgeTimer(bool on) {
