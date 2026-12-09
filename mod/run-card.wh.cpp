@@ -1458,7 +1458,9 @@ void App::Update() {
             // work in this turn counts as when they ended (the clock, the time the card says it all took).
             if (slot && c.turnEnd && slot->kidsAt >= double(c.turnStart))
                 c.subsEnd = std::max(c.subsEnd, rc::Ms(slot->kidsAt));
-            bool held = slot && slot->hover;
+            // Kept past its time while it is pointed at, its row is open to type in, or a send from it is on its way
+            // or says what came of it (kNoteMs).
+            bool held = slot && (slot->hover || slot->composing || slot->sending || !slot->note.empty());
             if (!held && !rc::Lingers(c, rc::Ms(now), cfg_.doneSeconds * 1000.0, slot ? rc::Ms(slot->kidsAt) : 0)) continue;
             // card.subtasks off: the main session's steps only (after Lingers, which goes by the subs' last steps too).
             if (!cfg_.subtasks) rc::HideSubs(c);
