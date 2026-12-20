@@ -619,6 +619,7 @@ constexpr UINT kSnapshotMsg = WM_APP + 1;  // wParam: the folder's index, lParam
 constexpr UINT kSettingsMsg = WM_APP + 2;
 constexpr UINT kLinkMsg = WM_APP + 3;      // rc::Link's messages
 constexpr UINT kEditMsg = WM_APP + 4;      // 보내기's edit box lost the keys
+constexpr UINT kReflowMsg = WM_APP + 5;    // a request left during layout: repaint without it
 constexpr double kNoteMs = 3000;           // what came of a send stays in its row this long
 constexpr double kSayWaitMs = 60000;       // a send Bloom has not answered by then did not go
 constexpr int kSayMax = 20000;             // the most characters a send carries (Bloom takes no more)
@@ -751,6 +752,7 @@ private:
         std::wstring draft;      // the words typed, while the edit box is elsewhere
         std::string draftFor;    // ... the session the row answered when they were begun (empty: no words); they go there
         bool draftAsk = false;   // ... and it was open for that session's question then (rc::SayTarget)
+        std::string draftRequest, sentRequest;  // the question the words belonged to when typing began
         std::wstring sent;       // the words gone to Bloom: back in the box when they did not go
         std::string sentFor;     // ... and their draftFor, draftAsk, back with them
         bool sentAsk = false;
@@ -890,6 +892,14 @@ private:
     void ArmFrames();
     std::string KeyOf(const Slot& s, rc::View view, double now) const;
     Slot* Find(const std::string& id);
+    bool Presented(const Slot* s) const;
+    bool Shows(const std::string& session,
+               const std::string& phase,
+               double pid,
+               double since,
+               const std::string& request);
+    bool ShowsRequest(const Slot* s, const rc::Ask& a) const;
+    void ReturnUnshown();
     std::string CardFor(const std::string& session) const;
     std::wstring SubWho(const std::string& session) const;
     Slot* At(POINT client, rc::Hit* hit);
@@ -1359,6 +1369,59 @@ App::Slot* App::Find(const std::string& id) {
     return nullptr;
 }
 
+// A slot alone proves little: overflow, a failed draw, a disappearing window or a full-screen app can leave
+// it alive without any card to read. A failed or missing receipt costs only a normal Bloom notification.
+bool App::Presented(const Slot* s) const {
+    if (hidden_ || !s || s->gone || !s->root || !s->placed || s->key.empty() || !IsWindowVisible(hwnd_) ||
+        IsIconic(hwnd_))
+        return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd_, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    const auto& b = s->box;
+    return b.w > 0 && b.h > 0 && b.x >= area_.x && b.y >= area_.y && b.Right() <= area_.Right() &&
+           b.Bottom() <= area_.Bottom();
+}
+
+bool App::Shows(const std::string& session,
+                const std::string& phase,
+                double pid,
+                double since,
+                const std::string& request) {
+    if (session.empty() || pid < 0) return false;
+    const Slot* s = Find(CardFor(session));
+    if (!Presented(s)) return false;
+    if (pid > 0) {
+        const Status* st = StatusOf(session);
+        if (!st || st->pid != pid || !st->alive || !st->interactive) return false;
+    }
+    auto it = asks_.find(s->id);
+    const rc::Ask* ask = it == asks_.end() ? nullptr : &it->second;
+    if (!request.empty() && (!ask || ask->requestId != request)) return false;
+    if (ask && (!s->ask || s->ask->id != ask->id)) return false;
+    return rc::Covers(s->card, ask, session, phase, since, s->open && s->drawn == rc::View::Card);
+}
+
+bool App::ShowsRequest(const Slot* s, const rc::Ask& a) const {
+    return cfg_.approvals && Presented(s) && s->open && s->drawn == rc::View::Card && s->ask && s->ask->id == a.id &&
+           s->card.phase == rc::Phase::Approve;
+}
+
+// An approval stays ours only as long as the whole card stays visible. Do not re-enter Layout from a click
+// or an in-flight render. The next message removes the request's controls; they are already inert.
+void App::ReturnUnshown() {
+    bool changed = false;
+    for (auto it = asks_.begin(); it != asks_.end();) {
+        if (it->second.inRow || ShowsRequest(Find(it->first), it->second)) {
+            ++it;
+            continue;
+        }
+        link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(it->second.id) + "}");
+        it = asks_.erase(it);
+        changed = true;
+    }
+    if (changed) PostMessageW(hwnd_, kReflowMsg, 0, 0);
+}
+
 // The session whose card shows a session's requests and questions: its own, or the one it is a sub-session of (among
 // the sessions Update took, as its cards have them).
 std::string App::CardFor(const std::string& session) const {
@@ -1520,7 +1583,7 @@ void App::Update() {
     // Bloom's requests for sessions no longer shown go back to Bloom.
     for (auto it = asks_.begin(); it != asks_.end();) {
         if (!seen.count(it->first)) {
-            link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(it->second.id) + "}");
+            if (!it->second.inRow) link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(it->second.id) + "}");
             it = asks_.erase(it);
         } else {
             ++it;
@@ -1780,6 +1843,7 @@ void App::Layout() {
     if (moved) SetRegion(true);
     ArmFrames();
     PlaceEdit();
+    if (!asks_.empty()) ReturnUnshown();
 }
 
 void App::MakeVisuals(Slot& s) {
@@ -1839,6 +1903,7 @@ void App::MakeVisuals(Slot& s) {
 
 // `measured`: the card's size at rest as Layout just measured it for this view, at `at` (its Now); else measured here.
 void App::Draw(Slot& s, rc::View view, const rc::Size* measured, double at) {
+    s.key.clear();  // no positive receipt until this draw succeeded
     double now = measured && at >= 0 ? at : Now(), tick = Tick();
     auto a = asks_.find(s.id);
     const rc::Ask* ask = a != asks_.end() ? &a->second : nullptr;
@@ -1864,11 +1929,13 @@ void App::Draw(Slot& s, rc::View view, const rc::Size* measured, double at) {
     dc->SetTransform(D2D1::Matrix3x2F::Translation(float(offset.x), float(offset.y)));
     dc->Clear(&clear);
     dc->SetTransform(D2D1::Matrix3x2F::Scale(scale_, scale_) * D2D1::Matrix3x2F::Translation(float(offset.x), float(offset.y)));
+    bool painted = false;
     try {
         rc::Motion m = MotionOf(s, tick);
         // The body's height: the size at rest, unless rows or 보내기's row are on their way (only those move it).
         float bodyH = view == rc::View::Card && m.rows >= 1 && m.say >= 1 ? L.h : -1;
         s.laid = painter_->Run(dc.get(), s.card, ask, view, look_, rc::Ms(now), s.ptr, g_korean, false, &m, bodyH);
+        painted = true;
     } catch (...) {
         Wh_Log(L"paint failed");
     }
@@ -1878,8 +1945,8 @@ void App::Draw(Slot& s, rc::View view, const rc::Size* measured, double at) {
         Recover();
         return;
     }
+    if (FAILED(hr) || !painted) return;
     s.drawn = view;
-    s.key = KeyOf(s, view, now);
     s.sprite.Size({float(w), float(h)});
     if (s.glass) s.glass.Size({float(w), float(h)});  // the clip gives it the card's shape
     s.ring.Size({float(w), float(h)});
@@ -1889,6 +1956,7 @@ void App::Draw(Slot& s, rc::View view, const rc::Size* measured, double at) {
     s.ringBrush.Color(WinColor(look_.text));
     s.ring.Shapes().GetAt(0).as<wuc::CompositionSpriteShape>().StrokeThickness(rc::kRingW * scale_);
     Shine(s);
+    s.key = KeyOf(s, view, now);
 }
 
 void App::Spin(Slot& s, bool on) {
@@ -2307,7 +2375,8 @@ void App::OnLink(WPARAM what, std::string* line) {
     std::unique_ptr<std::string> own(line);
     CatchUp();
     if (what == rc::Link::kUp) {
-        link_.Send(std::string("{\"t\":\"hello\",\"v\":1,\"approvals\":") + (cfg_.approvals ? "true" : "false") + "}");
+        link_.Send(std::string("{\"t\":\"hello\",\"v\":1,\"visibility\":true,\"approvals\":") +
+                   (cfg_.approvals ? "true" : "false") + "}");
         for (auto& s : slots_) s->canAsked = false;  // asked again of this Bloom (Update)
         kinAsked_.clear();
         kinHeard_ = false;
@@ -2334,6 +2403,17 @@ void App::OnLink(WPARAM what, std::string* line) {
     bool answered = false;
     try {
         std::wstring t(o.GetNamedString(L"t", L""));
+        if (t == L"visible") {
+            std::string id = winrt::to_string(o.GetNamedString(L"id", L""));
+            if (id.empty()) return;
+            CheckFullscreen();
+            bool visible = Shows(winrt::to_string(o.GetNamedString(L"session", L"")),
+                                 winrt::to_string(o.GetNamedString(L"phase", L"")), o.GetNamedNumber(L"pid", -1),
+                                 o.GetNamedNumber(L"since", 0), winrt::to_string(o.GetNamedString(L"requestId", L"")));
+            link_.Send("{\"t\":\"visible\",\"id\":" + rc::JsonString(id) +
+                       ",\"visible\":" + (visible ? "true" : "false") + "}");
+            return;
+        }
         // AskUserQuestion's questions as Bloom passes them on (its requests, a T3 session's question).
         auto questions = [&](rc::Ask& a) {
             if (!o.HasKey(L"questions") || o.GetNamedValue(L"questions").ValueType() != wdj::JsonValueType::Array) return;
@@ -2369,15 +2449,25 @@ void App::OnLink(WPARAM what, std::string* line) {
             }
             // Shown only whole (Fits; the card no taller than the room), and one at a time per card: a second one
             // (parallel subagents ask under their session's id) goes to Bloom's card, which shows several at once.
+            CheckFullscreen();
             Slot* s = Find(card);
             bool show = cfg_.approvals && s && !hidden_ && !a.id.empty() && !asks_.count(card) &&
                         painter_->Fits(a, g_korean) &&
                         painter_->AskH(s->card, a, look_, rc::Ms(Now()), g_korean) <= rc::Room(room_, Margin());
-            link_.Send(std::string("{\"t\":\"") + (show ? "shown" : "none") + "\",\"id\":" + rc::JsonString(a.id) + "}");
-            answered = true;
-            if (!show) return;
+            if (!show) {
+                link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(a.id) + "}");
+                return;
+            }
             asks_[card] = std::move(a);
             Update();
+            // Update or ReturnUnshown already sent none if the session went away or the layout did not fit.
+            if (auto it = asks_.find(card); it != asks_.end() && it->second.id == askId) {
+                if (ShowsRequest(Find(card), it->second))
+                    link_.Send("{\"t\":\"shown\",\"id\":" + rc::JsonString(askId) + "}");
+                else
+                    ReturnUnshown();
+            }
+            answered = true;
         } else if (t == L"question") {
             // A T3 session's question with its choices, when it still waits on it: on its own card, or a sub-session's
             // on the card of the session it works for. No other card shows it, so one too tall for the room takes
@@ -2386,7 +2476,8 @@ void App::OnLink(WPARAM what, std::string* line) {
             Slot* s = Find(CardFor(session));
             if (!s || !s->askOpened || s->askFor != session || asks_.count(s->id)) return;
             rc::Ask a;
-            a.id = "t3:" + session;
+            a.requestId = winrt::to_string(o.GetNamedString(L"requestId", L""));
+            a.id = "t3:" + session + ":" + a.requestId;
             a.tool = L"AskUserQuestion";
             a.inRow = true;
             a.sourced = true;
@@ -2436,7 +2527,15 @@ void App::OnLink(WPARAM what, std::string* line) {
         }
     } catch (...) {
         Wh_Log(L"a line from Bloom was not understood");
-        if (!askId.empty() && !answered) link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(askId) + "}");
+        if (!askId.empty() && !answered) {
+            for (auto it = asks_.begin(); it != asks_.end(); ++it) {
+                if (it->second.id != askId) continue;
+                asks_.erase(it);
+                PostMessageW(hwnd_, kReflowMsg, 0, 0);
+                break;
+            }
+            link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(askId) + "}");
+        }
     }
 }
 
@@ -2619,6 +2718,10 @@ void App::PageTurn() {
 void App::Answer(Slot& s, const std::string& json) {
     auto a = asks_.find(s.id);
     if (a == asks_.end() || a->second.inRow) return;
+    if (!ShowsRequest(&s, a->second)) {
+        ReturnUnshown();
+        return;
+    }
     // "In terminal": Bloom brings the session's window forward, with the right to that this click gave explorer.
     if (DWORD bloom = link_.BloomPid()) AllowSetForegroundWindow(bloom);
     link_.Send("{\"t\":\"answer\",\"id\":" + rc::JsonString(a->second.id) + "," + json + "}");
@@ -2828,12 +2931,14 @@ void App::SendSay(Slot& s) {
     s.sent = s.draft;
     s.sentFor = s.draftFor;
     s.sentAsk = s.draftAsk;
+    s.sentRequest = std::move(s.draftRequest);
+    s.draftRequest.clear();
     s.draft.clear();
     s.draftFor.clear();
     s.draftAsk = false;
     s.composing = false;
     s.noteAt = Tick();
-    if (to.over) {
+    if (to.over || (q && !s.sentRequest.empty() && s.sentRequest != q->requestId)) {
         s.sentFor.clear();
         Said(s, false, L"no-question");
         SyncSay(s);
@@ -2843,12 +2948,14 @@ void App::SendSay(Slot& s) {
     std::optional<std::vector<std::vector<int>>> picks;
     if (q && (q->from.empty() ? s.id : q->from) == to.session) {
         picks = q->picks;
+        s.sentRequest = q->requestId;
         asks_.erase(a);  // its choices go with the send; a send that fails asks Bloom for them again (Said)
     }
     s.sending = true;
     s.note = rc::Tr(g_korean, L"보내는 중…", L"Sending…");
     s.noteBad = false;
-    if (!link_.Send(rc::SayLine(to.session, Narrow(s.sent), picks ? &*picks : nullptr))) Said(s, false, L"bloom");
+    if (!link_.Send(rc::SayLine(to.session, Narrow(s.sent), picks ? &*picks : nullptr, s.sentRequest)))
+        Said(s, false, L"bloom");
     SyncSay(s);
 }
 
@@ -2874,7 +2981,9 @@ void App::Said(Slot& s, bool ok, const std::wstring& word) {
         s.draft = s.sent;
         s.draftFor = word == L"no-question" ? std::string() : s.sentFor;
         s.draftAsk = !s.draftFor.empty() && s.sentAsk;
+        if (word != L"no-question") s.draftRequest = s.sentRequest;
     }
+    s.sentRequest.clear();
     s.sent.clear();
     s.sentFor.clear();
     // the question still waits: its choices again
@@ -2918,9 +3027,11 @@ void App::OnEditChange() {
     if (blank) {
         s->draftFor.clear();
         s->draftAsk = false;
+        s->draftRequest.clear();
     } else if (s->draftFor.empty()) {
         s->draftFor = rc::RowFor(s->id, s->askOpened, s->askFor);
         s->draftAsk = s->askOpened;
+        if (s->draftAsk && s->ask && s->ask->inRow) s->draftRequest = s->ask->requestId;
     }
     if (s->card.typed != !blank) SyncSay(*s);
 }
@@ -3227,6 +3338,9 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             case kSettingsMsg:
                 if (self) self->OnSettings();
+                return 0;
+            case kReflowMsg:
+                if (self) self->Update();
                 return 0;
             case kLinkMsg:
                 if (self) self->OnLink(wParam, reinterpret_cast<std::string*>(lParam));

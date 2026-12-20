@@ -15,9 +15,10 @@ design follows the run-status card shared by @eliakuratli; colours and type are
   corners, top and bottom centre, left and right middle). Several sessions stack from that place
   in the order they came, and the others move smoothly as one opens or folds; the middle places
   spread evenly up and down.
-- While the add-on is connected, Bloom leaves out its own Claude Code notices (working, done,
-  waiting for approval). Codex and usage notices stay. Turn the add-on off and Bloom's notices
-  come back.
+- When both versions support display checks, Bloom skips a Claude Code notice only when a card
+  shows that task and its current state. If it cannot show the task or stops responding, Bloom
+  uses your notification settings. Older Bloom versions check the connection alone. Codex and usage
+  notices are unchanged.
 - It reads the transcripts Claude Code writes (`%USERPROFILE%\.claude\projects`, other config
   folders and Bloom's account folders too) and uses no tokens. It shows tool names, the last part
   of a file path, a web address's host and the short descriptions the model writes; no message

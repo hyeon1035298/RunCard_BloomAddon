@@ -14,6 +14,8 @@
 //   it has been asked for <n> times with none
 // steps:
 //   wait <ms>            pump messages for a while
+//   visible <session> <phase> <pid> <since-ms> <0|1>   expect a fresh visibility receipt
+//   show <0|1>           hide or show this test process's card window
 //   values <json>        write values.json (as Bloom does); "$log": true and the monitor are added
 //   bloom <json>         write the --bloom file (a whole settings.json, as {"uiStyle":"dew","accent":"rose"})
 //   under <0|1>          이슬's glass window must be there, below the cards' window and owning it (1), or not (0)
@@ -235,15 +237,21 @@ void AnswerAsT3(const std::string& line) {
             return;
         }
         ToCards("{\"t\":\"question\",\"session\":\"" + session +
-                "\",\"questions\":["
-                "{\"header\":\"환불\",\"text\":\"이미 나간 청구서의 차액은 어떻게 돌려줄까요? 지난달 청구서 가운데 반올림이 "
+                "\",\"requestId\":\"req-1\",\"questions\":["
+                "{\"header\":\"환불\",\"text\":\"이미 나간 청구서의 차액은 어떻게 돌려줄까요? 지난달 청구서 가운데 "
+                "반올림이 "
                 "달라지는 것이 40건쯤 있고, 금액은 건마다 1센트입니다.\",\"multi\":false,\"choices\":["
-                "{\"label\":\"다음 청구서에서 빼기 (추천)\",\"description\":\"다음 달 청구서에 차액만큼 빼는 줄을 한 줄 넣습니다. "
-                "고객이 따로 할 일이 없고, 회계 쪽에서는 월말 대사에 그 줄이 그대로 보입니다. 해지한 고객에게는 다음 청구서가 "
+                "{\"label\":\"다음 청구서에서 빼기 (추천)\",\"description\":\"다음 달 청구서에 차액만큼 빼는 줄을 한 "
+                "줄 넣습니다. "
+                "고객이 따로 할 일이 없고, 회계 쪽에서는 월말 대사에 그 줄이 그대로 보입니다. 해지한 고객에게는 다음 "
+                "청구서가 "
                 "없어서 따로 환불해야 합니다.\"},"
-                "{\"label\":\"바로 환불하기\",\"description\":\"결제 수단으로 차액을 바로 돌려보냅니다. 1센트짜리 환불이 40건쯤 "
-                "나가고, 건마다 결제 대행사의 환불 기록과 고객에게 가는 알림 메일이 하나씩 생깁니다. 카드사에 따라 명세서에 "
-                "찍히기까지 며칠이 걸리고, 그동안 문의가 올 수 있습니다. 환불 수수료는 없지만 대행사 화면에서 건별로 확인해야 "
+                "{\"label\":\"바로 환불하기\",\"description\":\"결제 수단으로 차액을 바로 돌려보냅니다. 1센트짜리 "
+                "환불이 40건쯤 "
+                "나가고, 건마다 결제 대행사의 환불 기록과 고객에게 가는 알림 메일이 하나씩 생깁니다. 카드사에 따라 "
+                "명세서에 "
+                "찍히기까지 며칠이 걸리고, 그동안 문의가 올 수 있습니다. 환불 수수료는 없지만 대행사 화면에서 건별로 "
+                "확인해야 "
                 "하며, 실패한 환불은 다음 날 다시 시도하고, 세 번 실패하면 담당자에게 알림이 갑니다.\"}]},"
                 "{\"header\":\"통화\",\"text\":\"어느 통화부터 적용할까요?\",\"multi\":false,\"choices\":["
                 "{\"label\":\"원화\",\"description\":\"\"},{\"label\":\"달러\",\"description\":\"\"}]}]}");
@@ -720,6 +728,18 @@ int wmain(int argc, wchar_t** argv) {
             for (int k = 0; CardBox(k, r); k++) printf(" [%ld,%ld %ldx%ld]", r.left, r.top, r.right - r.left, r.bottom - r.top);
             printf("\n");
             fflush(stdout);
+        } else if (s == L"visible" || s == L"question-visible") {
+            std::string id = "visible-" + std::to_string(i);
+            std::string request = s == L"question-visible" ? ",\"requestId\":\"" + Narrow(arg(6)) + "\"" : "";
+            ToCards("{\"t\":\"visible\",\"id\":\"" + id + "\",\"session\":\"" + Narrow(arg(1)) + "\",\"phase\":\"" +
+                    Narrow(arg(2)) + "\",\"pid\":" + Narrow(arg(3)) + ",\"since\":" + Narrow(arg(4)) + request + "}");
+            std::string receipt = "\"id\":\"" + id + "\",\"visible\":" + (arg(5) == L"1" ? "true" : "false");
+            Check(WaitFor([&] { return Heard(receipt); }, 700), ("card receipt " + receipt).c_str());
+            i += s == L"question-visible" ? 6 : 5;
+        } else if (s == L"show") {
+            ShowWindow(Cards(), arg(1) == L"1" ? SW_SHOWNOACTIVATE : SW_HIDE);
+            i++;
+            Pump(100);
         } else if (s == L"heard") {
             Check(Heard(Narrow(arg(1))), ("Bloom heard " + Narrow(arg(1))).c_str());
             i++;

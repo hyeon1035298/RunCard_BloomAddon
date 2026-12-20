@@ -84,6 +84,27 @@ void Fixtures(bool ko) {
     Check(work.model == L"Claude Sonnet 5.5", "model name");
     rc::Card done = rc::CardOf(Session(true), ko);
     Check(done.phase == rc::Phase::Done && !rc::Current(done), "done: phase, nothing running");
+    Check(rc::Covers(work, nullptr, work.id, "start", kT0, false), "a working pill shows its own start");
+    Check(!rc::Covers(work, nullptr, "other", "start", kT0, true), "no claim for another session");
+    Check(!rc::Covers(work, nullptr, work.id, "waiting", kT0, true), "working does not show waiting");
+    Check(rc::Covers(done, nullptr, done.id, "done", kT0, true), "the finished card covers its own completion");
+    Check(!rc::Covers(done, nullptr, done.id, "done", kT0, false), "no claim for a folded completion");
+    Check(!rc::Covers(done, nullptr, done.id, "done", *done.turnEnd + 1, true), "old completion held open");
+    rc::Card waiting = work;
+    waiting.phase = rc::Phase::Ask;
+    Check(rc::Covers(waiting, nullptr, work.id, "waiting", kT0, true), "a visible waiting card");
+    Check(!rc::Covers(waiting, nullptr, work.id, "question", kT0, true), "waiting without answer controls");
+    waiting.phase = rc::Phase::Approve;
+    waiting.canSay = true;
+    rc::Ask request;
+    request.from = "sub";
+    request.inRow = true;
+    request.questions.emplace_back();
+    Check(rc::Covers(waiting, &request, "sub", "question", kT0, true), "a child's question on its parent");
+    Check(!rc::Covers(waiting, &request, work.id, "question", kT0, true), "not its parent's question");
+    Check(!rc::Covers(waiting, &request, "sub", "question", kT0, false), "no claim without visible choices");
+    request.inRow = false;
+    Check(!rc::Covers(waiting, &request, "sub", "question", kT0, true), "a hook request is not a T3 question");
     Check(rc::ModelName("claude-haiku-4-5-20251001") == L"Claude Haiku 4.5", "model name: date left out");
     Check(rc::ModelName("claude-opus-5-5[1m]") == L"Claude Opus 5.5", "model name: [1m] left out");
     Check(rc::Clock(13200) == L"0:13" && rc::Clock(3723000) == L"1:02:03", "clock");
@@ -609,6 +630,9 @@ void KinChecks(bool ko) {
     Check(rc::SayLine("child", "ok", &picks) == "{\"t\":\"say\",\"session\":\"child\",\"text\":\"ok\",\"picks\":[[1]]}" &&
               rc::SessionLine("kin", "main") == "{\"t\":\"kin\",\"session\":\"main\"}",
           "lines: say with picks to the sub-session, kin");
+    Check(rc::SayLine("child", "typed", nullptr, "req1") ==
+              R"({"t":"say","session":"child","text":"typed","requestId":"req1"})",
+          "the request id follows a typed answer without picks");
 }
 
 // A sub at work only while Bloom says so, its subs' subs on the card, a sub's number kept across its two names, a

@@ -293,8 +293,12 @@ inline std::string SessionLine(const char* t, const std::string& session) {
 }
 
 // `say`: words (UTF-8) for a session, with the choices picked for the question it waits on when there is one.
-inline std::string SayLine(const std::string& session, const std::string& text, const std::vector<std::vector<int>>* picks) {
+inline std::string SayLine(const std::string& session,
+                           const std::string& text,
+                           const std::vector<std::vector<int>>* picks,
+                           const std::string& requestId = {}) {
     std::string line = "{\"t\":\"say\",\"session\":" + JsonString(session) + ",\"text\":" + JsonString(text);
+    if (!requestId.empty()) line += ",\"requestId\":" + JsonString(requestId);
     if (picks) {
         line += ",\"picks\":[";
         for (size_t i = 0; i < picks->size(); i++) {

@@ -85,6 +85,7 @@ struct Ask {
     std::wstring sub;
     std::string from;
     bool sourced = false;  // whose it is is settled (a subagent's request is told from the board once it shows there)
+    std::string requestId;  // a T3 question's original request, if supported by Bloom
     bool Answered() const {
         if (questions.empty()) return false;
         for (size_t i = 0; i < questions.size(); i++)
@@ -798,6 +799,29 @@ inline void WorkOn(Card& c) {
 // do not keep it).
 inline bool WorksOn(const Card& c) {
     return SubsAtWork(c) > 0 || (c.tasksRunning > 0 && c.phase == Phase::Work);
+}
+
+// What a painted card actually tells the user. A parent's steps are not a receipt for a child's notices;
+// only a question with its own answer controls can stand in for that child's question. A finished card kept
+// on screen by the pointer cannot claim the following turn.
+inline bool Covers(const Card& c,
+                   const Ask* ask,
+                   std::string_view session,
+                   std::string_view phase,
+                   double since,
+                   bool open) {
+    if (session.empty() || !(since > 0)) return false;
+    if (phase == "question" || phase == "waiting") {
+        if (!open) return false;
+        if (ask) {
+            if ((ask->from.empty() ? c.id : ask->from) != session || c.phase != Phase::Approve) return false;
+            return phase == "waiting" || (ask->inRow && c.canSay && !ask->questions.empty());
+        }
+        return phase == "waiting" && c.id == session && c.phase == Phase::Ask && !c.turnEnd;
+    }
+    if (c.id != session || !c.turnStart || c.turnStart > since + kClockAheadMs) return false;
+    if (phase == "start") return c.phase == Phase::Work && !c.turnEnd;
+    return phase == "done" && open && c.phase == Phase::Done && c.turnEnd && *c.turnEnd >= since && !WorksOn(c);
 }
 
 // Whether a card is still shown at `now`: its turn runs, work goes on past it, or it ended (the turn, its subs' last
