@@ -3042,8 +3042,9 @@ void App::OnEditChange() {
         s->draftRequest.clear();
         s->reviewNote.clear();
     } else if (s->reviewNote.empty() ? s->draftFor.empty()
-                                     : text != s->draft && (!s->askOpened || (s->ask && s->ask->inRow)) &&
-                                           s->draftFor == rc::RowFor(s->id, s->askOpened, s->askFor)) {
+                                     : text != s->draft && (!s->askOpened || (s->ask && s->ask->inRow))) {
+        // Edited after a rejection: the words now answer what the row shows, even another session's question.
+        // Keeping them on a session whose question is over would leave them unsendable until the box is cleared.
         s->reviewNote.clear();
         s->draftFor = rc::RowFor(s->id, s->askOpened, s->askFor);
         s->draftAsk = s->askOpened;
