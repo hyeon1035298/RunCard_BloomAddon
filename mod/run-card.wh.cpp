@@ -753,6 +753,7 @@ private:
         std::string draftFor;    // ... the session the row answered when they were begun (empty: no words); they go there
         bool draftAsk = false;   // ... and it was open for that session's question then (rc::SayTarget)
         std::string draftRequest, sentRequest;  // the question the words belonged to when typing began
+        std::wstring reviewNote;  // a rejected answer needs an edit before it can target a different question
         std::wstring sent;       // the words gone to Bloom: back in the box when they did not go
         std::string sentFor;     // ... and their draftFor, draftAsk, back with them
         bool sentAsk = false;
@@ -2924,6 +2925,13 @@ void App::SendSay(Slot& s) {
         SyncSay(s);
         return;
     }
+    if (!s.reviewNote.empty()) {
+        s.note = s.reviewNote;
+        s.noteBad = true;
+        s.noteAt = Tick();
+        SyncSay(s);
+        return;
+    }
     // The words go to the session the row answered when they were begun (a sub-session's question, on its parent's
     // card, or the card's own), else to the one it answers now; words begun for a question that is over go nowhere
     // (as Bloom's no-question: back in the box, saying so).
@@ -2939,8 +2947,7 @@ void App::SendSay(Slot& s) {
     s.composing = false;
     s.noteAt = Tick();
     if (to.over || (q && !s.sentRequest.empty() && s.sentRequest != q->requestId)) {
-        s.sentFor.clear();
-        Said(s, false, L"no-question");
+        Said(s, false, to.over ? L"no-question" : L"question-changed");
         SyncSay(s);
         return;
     }
@@ -2970,6 +2977,9 @@ void App::Said(Slot& s, bool ok, const std::wstring& word) {
                  : word == L"steered" ? rc::Tr(ko, L"현재 턴에 전달했습니다", L"Sent to the current turn")
                  : word == L"started" ? rc::Tr(ko, L"보냈습니다", L"Sent")
                                       : rc::Tr(ko, L"다음 턴으로 보냈습니다", L"Queued for the next turn");
+    else if (word == L"question-changed")
+        s.note = rc::Tr(ko, L"질문이 바뀌었습니다. 내용을 확인한 뒤 다시 보내세요",
+                        L"The question changed. Check your reply and send it again");
     else
         s.note = word == L"t3-off"      ? rc::Tr(ko, L"T3가 꺼져 있어 보내지 못했습니다", L"Could not send because T3 is not running")
                  : word == L"no-thread" ? rc::Tr(ko, L"T3에서 이 세션을 찾을 수 없습니다", L"Could not find this session in T3")
@@ -2977,11 +2987,12 @@ void App::Said(Slot& s, bool ok, const std::wstring& word) {
                  : word == L"no-question" ? rc::Tr(ko, L"이미 종료된 질문입니다", L"This question has already ended")
                                         : rc::Tr(ko, L"보내지 못했어요", L"Failed to send");
     if (!ok && Blank(s.draft)) {
-        // Back in the box for the session they were for; for a question over, for whatever the row answers next.
+        // An old reply must not become a new message or go to a different question on another Enter.
         s.draft = s.sent;
-        s.draftFor = word == L"no-question" ? std::string() : s.sentFor;
-        s.draftAsk = !s.draftFor.empty() && s.sentAsk;
-        if (word != L"no-question") s.draftRequest = s.sentRequest;
+        s.draftFor = s.sentFor;
+        s.draftAsk = s.sentAsk;
+        s.draftRequest = s.sentRequest;
+        if ((word == L"question-changed" || word == L"no-question") && !Blank(s.draft)) s.reviewNote = s.note;
     }
     s.sentRequest.clear();
     s.sent.clear();
@@ -3023,14 +3034,20 @@ void App::OnEditBlur() {
 void App::OnEditChange() {
     Slot* s = Find(editFor_);
     if (!s) return;
-    bool blank = Blank(EditText());
+    auto text = EditText();
+    bool blank = Blank(text);
     if (blank) {
         s->draftFor.clear();
         s->draftAsk = false;
         s->draftRequest.clear();
-    } else if (s->draftFor.empty()) {
+        s->reviewNote.clear();
+    } else if (s->reviewNote.empty() ? s->draftFor.empty()
+                                     : text != s->draft && (!s->askOpened || (s->ask && s->ask->inRow)) &&
+                                           s->draftFor == rc::RowFor(s->id, s->askOpened, s->askFor)) {
+        s->reviewNote.clear();
         s->draftFor = rc::RowFor(s->id, s->askOpened, s->askFor);
         s->draftAsk = s->askOpened;
+        s->draftRequest.clear();
         if (s->draftAsk && s->ask && s->ask->inRow) s->draftRequest = s->ask->requestId;
     }
     if (s->card.typed != !blank) SyncSay(*s);
