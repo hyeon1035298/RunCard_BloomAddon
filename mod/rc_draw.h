@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Run card: a card drawn with Direct2D and DirectWrite, in Bloom's look (its Palette tokens for dark and light, its
-// accent, Segoe UI then Malgun Gothic, Segoe Fluent Icons). The layout follows the run-status card it was designed
-// from: a header (the mark, what is under way, the turn's clock), the model and the step, a bar of steps, the last
-// steps, a row of buttons. Folded, the card is its header alone, a pill.
+// Run card: a card drawn with Direct2D and DirectWrite, in whichever of Bloom's themes its Palette is (rc_look.h),
+// with Segoe UI then Malgun Gothic, and Segoe Fluent Icons. A header (the mark, what is under way, the turn's clock),
+// the line of the task with the step, the last steps or what is asked, a row of buttons. Folded, the card is its
+// header alone, a pill.
 //
 // One routine lays the card out and draws it: given no device context it only measures, so the size and the places
 // the buttons answer clicks at always match the picture. The spinning ring round the mark is not drawn here (the
@@ -11,145 +11,94 @@
 
 #pragma once
 
-#include "rc_color.h"
-#include "rc_dew.h"
+#include "rc_look.h"
 #include "rc_model.h"
 #include "si/si_draw.h"
 
 #include <d2d1_1.h>
+#include <d2d1_1helper.h>
 #include <dwrite_3.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <exception>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rc {
 
 using Microsoft::WRL::ComPtr;
 
-// ---- Bloom's tokens -------------------------------------------------------------------------------------------
+// ---- what the themes share, in DIPs -----------------------------------------------------------------------------
 
-struct Palette {
-    bool light = false;
-    bool dew = false;  // 이슬 (rc_dew.h): the body, the corners and the controls' edges are drawn its way
-    uint32_t surface, line, text, dim, faint, row, accent, accentInk, accentSoft, ok, danger, track, btn, btnHover,
-        btnEdge, well, hover, mark;
-    uint32_t shine;  // a working headline's resting tone, under the light swept over it
-    uint32_t field;  // the box to type in, opaque (the window's edit box takes its colour); the default style's is a button's
-    // A filled control (a primary button, the lit send button) and the words on it; a picked choice's row, its words,
-    // its note, its ring or box and the tick in a filled box.
-    uint32_t fill, fillInk, picked, pickedText, pickedNote, pickedMark, pickedTick;
-    // 이슬 alone: the rim inside the body, the light along a raised control's top, a filled part's top light and
-    // bottom shade.
-    uint32_t rimTop, rimMid, rimBottom, ctlTop, selTop, selBottom;
-};
+constexpr float kClockIn = 40;     // the clock of a card opening from its mark alone fades in over this much room
+constexpr int kRows = 5;           // steps shown
+constexpr int kSegments = 10;      // the pieces of the steps' gauge, at the most
+constexpr int kRequestLines = 16;  // source lines of a permission request; a longer one goes to Bloom's card
+constexpr int kShortLines = 3;     // a command of so many lines at the most keeps its terminal glyph
+constexpr float kRingW = 2;        // the spinning ring round the mark, its thickness
+constexpr float kIcon = 16;        // the box of an icon before words
 
-// Bloom Palette.cs: Popup, PopupLine, Text, TextDim, TextFaint, TileFg, Track, Btn, BtnHover, BtnEdge, Well, Hover,
-// Ok, Danger; AccentInk as Bloom picks it (its own ink when that reads on the accent, else the other).
-// The card's own: TextDim and TextFaint are lighter in dark and TextFaint darker in light, and AccentInk keeps its own
-// ink only from 4.5:1, so all the card's words read at 4.5:1 or more on the body, a hovered or picked choice and the
-// row to type in (Bloom's windows keep theirs).
-// `glass` (Bloom's 유리 투명도, 0-100; -1 without glass): the body is Bloom's glass fill over the blur behind it
-// (Palette.Glass: Solid, see-through by the setting) instead of the Popup colour.
-inline Palette MakePalette(bool light, uint32_t accent, int glass = -1) {
-    Palette p{};
-    p.light = light;
-    p.accent = accent;
-    p.accentSoft = (accent & 0x00FFFFFF) | 0x1F000000;
-    uint32_t ink = light ? 0xFFFAFAFA : 0xFF18181B, other = light ? 0xFF18181B : 0xFFFAFAFA;
-    double own = Contrast(ink, accent);
-    p.accentInk = own >= 4.5 || own >= Contrast(other, accent) ? ink : other;
-    if (light) {
-        p.surface = 0xFAFAFAFA, p.line = 0x1F111111, p.text = 0xFF11181C, p.dim = 0xFF3F3F46, p.faint = 0xFF5E5E67;
-        p.row = 0xFF27272A, p.ok = 0xFF0E793C, p.danger = 0xFFB3363A, p.track = 0x1A111111, p.btn = 0xFFFFFFFF;
-        p.btnHover = 0xFFF4F4F5, p.btnEdge = 0x26111111, p.well = 0x0D111111, p.hover = 0x14111111, p.mark = 0x14111111;
-        p.shine = p.faint;
-    } else {
-        p.surface = 0xF527272A, p.line = 0x1FFFFFFF, p.text = 0xFFECEDEE, p.dim = 0xFFC4C4CB, p.faint = 0xFFACACB4;
-        p.shine = 0xFFA1A1AA;
-        p.row = 0xFFD4D4D8, p.ok = 0xFF17C964, p.danger = 0xFFE77578, p.track = 0x1AFFFFFF, p.btn = 0xFF3F3F46;
-        p.btnHover = 0xFF52525B, p.btnEdge = 0x14FFFFFF, p.well = 0x660E0E10, p.hover = 0x14FFFFFF, p.mark = 0x14FFFFFF;
-    }
-    if (glass >= 0) {
-        uint32_t alpha = uint32_t(std::lround(2.55 * (100 - std::clamp(glass, 0, 100))));
-        p.surface = (light ? 0x00F4F4F5u : 0x0018181Bu) | alpha << 24;
-    }
-    p.field = p.btn;
-    p.fill = p.accent, p.fillInk = p.accentInk;
-    p.picked = p.accentSoft, p.pickedText = p.text, p.pickedNote = p.dim, p.pickedMark = p.accent, p.pickedTick = p.accentInk;
-    return p;
-}
-
-// The palette in 이슬 (rc_dew.h). `accent` is the theme's as above (the marks, the bar, the dots keep it); the filled
-// parts take the shade of `accentLight`, the accent's light-theme colour, in both themes, as Bloom's selected rows do
-// (rc::SelectionShade), under off-white words. `glass` as above; `frosted`: the glass has its luminosity layer, so the
-// body is the frost's own tint, else (the plain backdrop) the ground see-through by `glass`.
-inline Palette MakeDewPalette(bool light, uint32_t accent, uint32_t accentLight, int glass = -1, bool frosted = true) {
-    const dew::Look& k = dew::For(light);
-    Palette p = MakePalette(light, accent);
-    p.dew = true;
-    p.surface = glass < 0 ? k.ground
-                : frosted ? k.tint
-                          : (k.ground & 0x00FFFFFF) | uint32_t(std::lround(2.55 * (100 - std::clamp(glass, 0, 100)))) << 24;
-    p.dim = k.dim, p.faint = k.faint, p.shine = k.faint;
-    p.btn = k.ctl, p.btnHover = k.ctlHover, p.field = k.field, p.well = k.well, p.ctlTop = k.ctlTop;
-    p.btnEdge = k.faint & 0x00FFFFFF;  // no outline at rest: the box to type in gets one as it takes the keys
-    p.rimTop = k.rimTop, p.rimMid = k.rimMid, p.rimBottom = k.rimBottom;
-    p.selTop = k.selTop, p.selBottom = k.selBottom;
-    p.fill = light ? SelectionShade(accentLight) : SelectionShade(accentLight, k.ground, dew::kSelStandOut);
-    p.fillInk = kOffWhite;
-    p.picked = p.fill, p.pickedText = p.pickedNote = p.pickedMark = kOffWhite, p.pickedTick = p.fill;
-    return p;
-}
-
-// ---- measures, in DIPs ------------------------------------------------------------------------------------------
-
-constexpr float kCardW = 340;
-constexpr float kPad = 14;
-constexpr float kRadius = 12;  // Bloom's popup surfaces
-// An open card's corner in the palette's style, and a row's or a block's inside it.
-inline float CardRadius(const Palette& p) { return p.dew ? dew::kCard : kRadius; }
-inline float RowRadius(const Palette& p) { return p.dew ? dew::kRow : 8; }
-constexpr float kPillH = 38;
-constexpr float kPillMinW = 196;
-// A pill of a row (card.arrange = row) with pill.width = same: shorter than a card, so folding a card narrows the row.
-constexpr float kRowPillW = 220;
-constexpr float kClockIn = 40;    // the clock of a card opening from its mark alone fades in over this much room
-constexpr float kMark = 22;       // the mark's circle
-constexpr float kMarkLeft = 9;    // from the left edge, pill and card alike
-constexpr float kHeaderH = 24;
-constexpr float kRowH = 23;
-constexpr int kRows = 5;          // steps shown
-constexpr int kSegments = 10;     // the bar's most segments
-constexpr float kBtnH = 28;
-constexpr int kRequestLines = 14;  // a permission request's lines on the card; a longer one goes to Bloom's card
-constexpr float kRingR = 10.5f, kRingW = 1.6f;  // the spinning ring round the mark
-// Claude's mark (the spark Claude's apps show; a trademark of Anthropic, see THIRD_PARTY.md), its path in a 24 × 24 box
-// as Simple Icons draws it.
-constexpr const char* kClaudeMark =
-    "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-"
-    ".1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-."
-    "1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0"
-    "607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4"
-    "893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1."
-    "0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.37"
-    "64-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.30"
-    "53 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-"
-    ".7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072"
-    ".4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6"
-    "193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.455"
-    "4-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125"
-    "-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218"
-    "-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.72"
-    "43 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385"
-    " 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z";
-constexpr float kClaudeSize = 14;  // the mark's width and height in the disc
+// Anthropic's logo, for the sessions of Claude Code (a trademark of Anthropic, see THIRD_PARTY.md), its path in a
+// 24 × 24 box as Simple Icons draws it.
+constexpr const char* kClaudeLogo =
+    "M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 "
+    "3.5528h3.7442L10.5363 "
+    "3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z";
+// OpenAI's mark in Bloom's 180 by 180 view box. See THIRD_PARTY.md.
+constexpr const char* kOpenAiLogo =
+    "M101.228 164.247C96.2776 164.247 91.5751 163.307 87.1201 161.426C82.6651 159.545 78.7051 156.921 75.2401 1"
+    "53.555C71.4781 154.842 67.5676 155.486 63.5086 155.486C56.8756 155.486 50.7376 153.852 45.0946 150.585C39."
+    "4516 147.318 34.8976 142.863 31.4326 137.22C28.0666 131.577 26.3836 125.291 26.3836 118.361C26.3836 115.49"
+    " 26.7796 112.371 27.5716 109.005C23.6116 105.342 20.5426 101.135 18.3646 96.3828C16.1866 91.5318 15.0976 8"
+    "6.4828 15.0976 81.2358C15.0976 75.8898 16.2361 70.7418 18.5131 65.7918C20.7901 60.8418 23.9581 56.5848 28."
+    "0171 53.0208C32.1751 49.3578 36.9766 46.8333 42.4216 45.4473C43.5106 39.8043 45.7876 34.7553 49.2526 30.30"
+    "03C52.8166 25.7463 57.1726 22.1823 62.3206 19.6083C67.4686 17.0343 72.9631 15.7473 78.8041 15.7473C83.7541"
+    " 15.7473 88.4566 16.6878 92.9116 18.5688C97.3666 20.4498 101.327 23.0733 104.792 26.4393C108.554 25.1523 1"
+    "12.464 24.5088 116.523 24.5088C123.156 24.5088 129.294 26.1423 134.937 29.4093C140.58 32.6763 145.085 37.1"
+    "313 148.451 42.7743C151.916 48.4173 153.648 54.7038 153.648 61.6338C153.648 64.5048 153.252 67.6233 152.46"
+    " 70.9893C156.42 74.6523 159.489 78.9093 161.667 83.7603C163.845 88.5123 164.934 93.5118 164.934 98.7588C16"
+    "4.934 104.105 163.796 109.253 161.519 114.203C159.242 119.153 156.024 123.459 151.866 127.122C147.807 130."
+    "686 143.055 133.161 137.61 134.547C136.521 140.19 134.195 145.239 130.631 149.694C127.166 154.248 122.859 "
+    "157.812 117.711 160.386C112.563 162.96 107.069 164.247 101.228 164.247ZM64.5481 145.685C69.4981 145.685 73"
+    ".8046 144.645 77.4676 142.566L105.386 126.528C106.376 125.835 106.871 124.895 106.871 123.707V110.936L70.9"
+    "336 131.577C68.7556 132.864 66.5776 132.864 64.3996 131.577L36.3331 115.391C36.3331 115.688 36.2836 116.03"
+    "4 36.1846 116.43C36.1846 116.826 36.1846 117.42 36.1846 118.212C36.1846 123.261 37.3726 127.914 39.7486 13"
+    "2.171C42.2236 136.329 45.6391 139.596 49.9951 141.972C54.3511 144.447 59.2021 145.685 64.5481 145.685ZM66."
+    "0331 121.479C66.6271 121.776 67.1716 121.925 67.6666 121.925C68.1616 121.925 68.6566 121.776 69.1516 121.4"
+    "79L80.2891 115.094L44.5006 94.3038C42.3226 93.0168 41.2336 91.0863 41.2336 88.5123V56.2878C36.2836 58.4658"
+    " 32.3236 61.8318 29.3536 66.3858C26.3836 70.8408 24.8986 75.7908 24.8986 81.2358C24.8986 86.0868 26.1361 9"
+    "0.7398 28.6111 95.1948C31.0861 99.6498 34.3036 103.016 38.2636 105.293L66.0331 121.479ZM101.228 154.446C10"
+    "6.475 154.446 111.227 153.258 115.484 150.882C119.741 148.506 123.107 145.239 125.582 141.081C128.057 136."
+    "923 129.294 132.27 129.294 127.122V95.0463C129.294 93.8583 128.799 92.9673 127.809 92.3733L116.523 85.8393"
+    "V127.271C116.523 129.845 115.434 131.775 113.256 133.062L85.1896 149.249C90.0406 152.714 95.3866 154.446 1"
+    "01.228 154.446ZM106.871 100.095V79.8993L90.09 70.3953L73.1611 79.8993V100.095L90.09 109.599L106.871 100.09"
+    "5ZM63.5086 52.7238C63.5086 50.1498 64.5976 48.2193 66.7756 46.9323L94.8421 30.7458C89.9911 27.2808 84.6451"
+    " 25.5483 78.8041 25.5483C73.5571 25.5483 68.8051 26.7363 64.5481 29.1123C60.2911 31.4883 56.9251 34.7553 5"
+    "4.4501 38.9133C52.0741 43.0713 50.8861 47.7243 50.8861 52.8723V84.7998C50.8861 85.9878 51.3811 86.9283 52."
+    "3711 87.6213L63.5086 94.1553V52.7238ZM138.947 123.707C143.897 121.529 147.807 118.163 150.678 113.609C153."
+    "648 109.055 155.133 104.105 155.133 98.7588C155.133 93.9078 153.896 89.2548 151.421 84.7998C148.946 80.344"
+    "8 145.728 76.9788 141.768 74.7018L113.999 58.6638C113.405 58.2678 112.86 58.1193 112.365 58.2183C111.87 58"
+    ".2183 111.375 58.3668 110.88 58.6638L99.7426 64.9008L135.68 85.8393C136.769 86.4333 137.561 87.2253 138.05"
+    "6 88.2153C138.65 89.1063 138.947 90.1953 138.947 91.4823V123.707ZM109.098 48.2688C111.276 46.8828 113.454 "
+    "46.8828 115.632 48.2688L143.847 64.7523C143.847 64.0593 143.847 63.1683 143.847 62.0793C143.847 57.3273 14"
+    "2.659 52.8228 140.283 48.5658C138.006 44.2098 134.69 40.7448 130.334 38.1708C126.077 35.5968 121.127 34.30"
+    "98 115.484 34.3098C110.534 34.3098 106.227 35.3493 102.564 37.4283L74.6461 53.4663C73.6561 54.1593 73.1611"
+    " 55.0998 73.1611 56.2878V69.0588L109.098 48.2688Z";
 // A running step's segment fills toward the end without reaching it: half after this long.
 constexpr double kHalfFillMs = 2500;
+
+// An open card's corner, and a row's inside it, `h` tall.
+inline float CardRadius(const Palette& p) {
+    return p.look.corner.panel;
+}
+inline float RowRadius(const Palette& p, float h) {
+    return std::min(p.look.corner.row, h / 2);
+}
 
 enum class View : uint8_t { Pill, Card };
 
@@ -161,13 +110,43 @@ struct Hit {
     D2D1_RECT_F r{};
     Act act = Act::None;
     int q = -1, choice = -1;
+    float radius = 0;  // the corners of what is drawn there
+    float seen = 1;    // how opaque it is drawn: under 1 while it comes in
+    double since = 0;  // from when it has been there, clear enough to answer (Stamp, rc_hit.h)
+    float moved = 0;   // ... and how far it has moved since
+    float least = 1;   // ... and how faint it was drawn since then at the most
+};
+
+// Whether a point lies in a rounded rectangle.
+inline bool Covers(const D2D1_RECT_F& r, float radius, float x, float y) {
+    if (x < r.left || y < r.top || x >= r.right || y >= r.bottom) return false;
+    radius = std::min({radius, (r.right - r.left) / 2, (r.bottom - r.top) / 2});
+    const float dx = std::max({r.left + radius - x, x - (r.right - radius), 0.0f});
+    const float dy = std::max({r.top + radius - y, y - (r.bottom - radius), 0.0f});
+    return dx * dx + dy * dy <= radius * radius;
+}
+
+// What the mouse button went down on: the card, the button, the question and choice it is of, and the request the card
+// showed (Ask::number; 0: none). Let go, it does what it says only on the same: a request that came or went meanwhile
+// has its buttons in the same place, and is not the one the press was for.
+struct Press {
+    std::string card;
+    uint64_t ask = 0;
+    Act act = Act::None;
+    int q = -1, choice = -1;
+    Press(const std::string& on, const Ask* shown, const Hit& hit)
+        : card(on), ask(shown ? shown->number : 0), act(hit.act), q(hit.q), choice(hit.choice) {}
+    bool operator==(const Press&) const = default;
 };
 
 struct Laid {
     float w = 0, h = 0;
+    uint64_t ask = 0;        // the request on it (Ask::number; 0: none)
     D2D1_POINT_2F markAt{};  // the mark's centre (the window puts the ring there)
+    float ring = 0;          // ... and the ring's radius
     std::vector<Hit> hits;
     D2D1_RECT_F title{};     // the headline's words
+    float titleSize = 0;     // ... their size
     std::wstring titleText;
     bool shine = false;      // drawn for the window's light (Motion::shine, a working headline at rest)
     D2D1_RECT_F field{};     // where the typed words go in the row to type in (the window's edit box), when composing
@@ -178,6 +157,8 @@ struct Pointer {
     Act hover = Act::None;
     int q = -1, choice = -1;
     bool pressed = false;
+    bool on = false;  // the pointer is on the card: it shows what it keeps to itself at rest
+    bool operator==(const Pointer&) const = default;
 };
 
 // ---- motion: as the run-status card the design came from moves ------------------------------------------------
@@ -293,6 +274,12 @@ struct Motion {
     bool shine = false;  // a working headline is drawn in its resting tone: the window sweeps the light over it
 };
 
+// Thrown by a drawing that can't be made: it ends there, and what it drew is not to be shown.
+struct DrawFailed : std::exception {
+    HRESULT hr;
+    explicit DrawFailed(HRESULT why) : hr(why) {}
+};
+
 class Painter {
 public:
     Painter(ID2D1Factory* d2d, IDWriteFactory* dwrite) : d2d_(d2d), dwrite_(dwrite) {
@@ -305,25 +292,27 @@ public:
             BOOL exists = FALSE;
             return fonts && SUCCEEDED(fonts->FindFamilyName(family, &index, &exists)) && exists;
         };
+        codeFont_ = has(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
         icons_ = has(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
-        mono_ = has(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
     }
 
     // Whether the card can show Bloom's request whole: every line of a permission request, every question and
     // choice in full. One that can't goes back to Bloom (`none`), whose own card shows it: nothing the user allows or
     // picks stays out of sight. (A T3 session's question is not asked this: Ask::Lines.)
-    bool Fits(const Ask& a, bool ko) {
+    bool Fits(const Ask& a, const Palette& p, bool ko) {
         ko_ = ko;
-        float tw = kCardW - 2 * kPad;
+        p_ = &p;
+        const Measures& z = p.size;
         if (a.questions.empty())
-            return Lines(a.body, RequestW(kCardW), kRequestSize, DWRITE_FONT_WEIGHT_NORMAL, mono_) <= kRequestLines;
+            return std::count(a.body.begin(), a.body.end(), L'\n') < kRequestLines && PlanOf(a).lines <= RequestRows();
+        float tw = z.w - 2 * z.side;
         float pager = a.questions.size() > 1 ? PagerW(a, int(a.questions.size()) - 1) + kPagerGap : 0;
         for (const Question& q : a.questions) {
-            if (Lines(q.text, tw, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD) > kWholeLines.question) return false;
-            if (TextW(QuestionTop(q), 11, DWRITE_FONT_WEIGHT_SEMI_BOLD) > tw - pager) return false;
+            if (Lines(q.text, tw, z.question) > kWholeLines.question) return false;
+            if (TextW(QuestionTop(q), kTopSize, DWRITE_FONT_WEIGHT_SEMI_BOLD) > tw - pager) return false;
             for (const Choice& ch : q.choices) {
-                if (Lines(ch.label, tw - 20, 12.5f, DWRITE_FONT_WEIGHT_NORMAL) > kWholeLines.label) return false;
-                if (Lines(ch.description, tw - 20, 11, DWRITE_FONT_WEIGHT_NORMAL) > kWholeLines.about) return false;
+                if (Lines(ch.label, tw - kChoiceIn, z.choice) > kWholeLines.label) return false;
+                if (Lines(ch.description, tw - kChoiceIn, z.note) > kWholeLines.about) return false;
             }
         }
         return true;
@@ -343,6 +332,8 @@ public:
     // Lays the card out and, with a dc, draws it at the dc's transform (DIPs). `ask` is Bloom's request for this
     // session (Phase::Approve), `now` the clock the times are read at, `motion` the changes under way (none: at rest).
     // `knownBodyH`: the card's height as laid out with these same arguments, when the caller has it (else measured).
+    // The card's ground is a plain rectangle: whoever shows the picture cuts it to the card's shape (the window's
+    // clip, which cuts the glass under it too, so that both thin out together along a corner).
     Laid Run(ID2D1DeviceContext* dc, const Card& c, const Ask* ask, View view, const Palette& p, Ms now,
              const Pointer& ptr, bool ko, bool ring = false, const Motion* motion = nullptr, float knownBodyH = -1) {
         static const Motion kRest;
@@ -356,12 +347,19 @@ public:
         ptr_ = ptr;
         ko_ = ko;
         alpha_ = 1;
+        const Measures& z = p.size;
         Laid L;
-        if (dc_) {
-            dc_->CreateSolidColorBrush(D2D1::ColorF(0, 0), brush_.ReleaseAndGetAddressOf());
-            dc_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        }
+        L.ask = ask ? ask->number : 0;
+        if (dc_) Begin();
         Phase phase = ask ? Phase::Approve : c.phase;
+        // The header goes from a pill's place to a card's as the card opens.
+        float opened = view == View::Pill ? 0 : std::clamp(m.open, 0.0f, 1.0f);
+        const Head head = opened <= 0 ? z.pill : opened >= 1 ? z.card : Between(z.pill, z.card, opened);
+        // The dot says the session waits for the person; a card that shows what is asked says it by that.
+        const bool waiting = Dotted(c, ask);
+        const bool dot = waiting && !(view == View::Card && ask);
+        const bool asking = waiting && view == View::Card;
+        L.ring = head.ring;
         if (view == View::Pill && iconPill_) {
             // The mark alone, in a circle the pill's height: its ring, dot or tick says how the session stands.
             L.w = L.h = kPillH;
@@ -369,9 +367,9 @@ public:
             L.markAt = {kPillH / 2, kPillH / 2};
             if (dc_) {
                 Body(L.w, kPillH, kPillH / 2);
-                Mark(L.markAt, phase, c, ring, m);
+                Mark(L.markAt, head, c.company, phase, dot, ring, m);
             }
-            L.hits.push_back({{0, 0, L.w, kPillH}, Act::Header});
+            if (c.openable || ask) L.hits.push_back({{0, 0, L.w, kPillH}, Act::Header});
             return L;
         }
         std::wstring headline = Headline(c, ask, phase);
@@ -379,112 +377,118 @@ public:
         std::wstring clock = Clock((!c.turnEnd || WorksOn(c) ? now : std::max(*c.turnEnd, c.subsEnd)) - c.turnStart);
 
         // The pill, and the card's header: [mark] [icon] what is under way ............ 0:13
-        // The card's header sits where the pill's does, so a pill opens into its card without a jump.
-        float headerH = view == View::Pill ? kPillH : kHeaderH;
-        float top = view == View::Pill ? 0 : (kPillH - kHeaderH) / 2;
-        float clockW = TextW(clock, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
-        float textX = TitleX(c, ask, phase);
+        float clockW = TextW(clock, z.small, DWRITE_FONT_WEIGHT_NORMAL, true);
+        float textX = TitleX(head, c, ask, phase);
         if (view == View::Pill) {
-            float want = textX + TextW(headline, 13, DWRITE_FONT_WEIGHT_NORMAL) + 14 + clockW + kPad;
-            L.w = samePill_ > 0 ? samePill_ : std::clamp(std::ceil(want), kPillMinW, kCardW);
+            float want = textX + TextW(headline, z.title.size, WeightOf(z.title)) + 14 + clockW + head.side;
+            L.w = samePill_ > 0 ? samePill_ : std::clamp(std::ceil(want), std::min(kPillMinW, z.w), z.w);
             // A pill whose words changed width goes to its new width with the window's clip.
             if (m.size < 1 && m.wasW > 0) L.w = m.wasW + (L.w - m.wasW) * Ease(m.size);
             L.h = kPillH;
         } else {
-            L.w = kCardW;
+            L.w = z.w;
         }
-        float markX = kMarkLeft + kMark / 2;
-        float cy = top + headerH / 2;
-        L.markAt = {markX, cy};
+        L.markAt = {head.markX, head.y};
         // Opening or folding, the card shows as wide as its clip: the clock stays at the clip's right edge.
         float edge = view == View::Card && m.open < 1 && m.pillW > 0 ? m.pillW + (L.w - m.pillW) * m.open : L.w;
-        float clockX = edge - kPad - clockW;
-        L.title = {textX, cy - 10, clockX - 10, cy + 10};
+        float clockX = edge - head.side - clockW;
+        const float half = z.title.line / 2;
+        L.title = {textX, head.y - half, clockX - 10, head.y + half};
         L.titleText = headline;
+        L.titleSize = z.title.size;
         if (dc_) {
-            Body(L.w, view == View::Pill ? kPillH : bodyH, view == View::Pill ? kPillH / 2 : CardRadius(p));
+            Body(L.w, view == View::Pill ? kPillH : bodyH, view == View::Pill ? kPillH / 2 : CardRadius(p), asking);
             // The mark pointed at is the card's close button (an X), on the pill too.
-            if (ptr_.hover == Act::Close) CloseMark(L.markAt);
-            else Mark(L.markAt, phase, c, ring, m);
+            if (ptr_.hover == Act::Close)
+                CloseMark(L.markAt, head);
+            else
+                Mark(L.markAt, head, c.company, phase, dot, ring, m);
             // The headline: a new one rises in as the old one rises out, inside the header's band. At rest a working
             // one is drawn in its resting tone for the light the window sweeps over it.
-            float titleLeft = markX + kMark / 2 + 7;
-            dc_->PushAxisAlignedClip({titleLeft, 0, std::max(titleLeft, clockX - 6), kPillH}, D2D1_ANTIALIAS_MODE_ALIASED);
-            if (m.title < 1 && m.titleWas) {
-                float k = Settle(m.title);
+            const uint32_t ink = p.look.text;
+            float titleLeft = head.titleX - 3;
+            dc_->PushAxisAlignedClip(
+                {titleLeft, head.y - kPillH / 2, std::max(titleLeft, clockX - 6), head.y + kPillH / 2},
+                D2D1_ANTIALIAS_MODE_ALIASED);
+            float changed = m.title < 1 && m.titleWas ? Settle(m.title) : 1;
+            if (changed < 1) {
                 Phase was = m.titleAsk ? Phase::Approve : m.titleWas->phase;
-                Faded(1 - k, -kTitleRise * k, 0, [&] { Title(*m.titleWas, m.titleAsk, was, cy, clockX, p.text); });
-                Faded(k, kTitleRise * (1 - k), 0, [&] { Title(c, ask, phase, cy, clockX, p.text); });
+                Faded(1 - changed, -kTitleRise * changed, 0,
+                      [&] { Title(head, *m.titleWas, m.titleAsk, was, clockX, ink); });
+                Faded(changed, kTitleRise * (1 - changed), 0, [&] { Title(head, c, ask, phase, clockX, ink); });
             } else {
                 // The light waits while the header's width moves (a pill resizing, a card opening or folding). A pill
                 // folded back from a card (Motion::open left at 0) is at rest, so it has the light too.
                 bool moving = m.size < 1 || (view == View::Card && m.open < 1);
                 L.shine = m.shine && !moving && phase == Phase::Work && !c.asking && !headline.empty();
-                Title(c, ask, phase, cy, clockX, L.shine ? p.shine : p.text);
+                Title(head, c, ask, phase, clockX, L.shine ? p.look.quiet : ink);
             }
             dc_->PopAxisAlignedClip();
             // A card opening from the mark alone has no room for the clock at first: it comes in as the clip clears
-            // the headline's start.
+            // the headline's start. Beside what is asked it shows only while the pointer is on the card.
             float clockIn = std::clamp((clockX - textX) / kClockIn, 0.0f, 1.0f);
-            auto drawClock = [&] { Text(clock, clockX, cy - 9, clockW + 1, 18, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, p.dim, true); };
-            if (clockIn >= 1) drawClock();
-            else if (clockIn > 0) Faded(clockIn, 0, 0, drawClock);
+            auto shows = [&](const Ask* a) { return !a || ptr_.on ? 1.0f : 0.0f; };
+            clockIn *= changed < 1 ? shows(m.titleAsk) * (1 - changed) + shows(ask) * changed : shows(ask);
+            if (clockIn > 0)
+                Faded(clockIn, 0, 0, [&] {
+                    Text(clock, clockX, head.y - 9, clockW + 1, 18, z.small, DWRITE_FONT_WEIGHT_NORMAL, p.look.faint,
+                         true);
+                });
         }
-        L.hits.push_back({{kMarkLeft - 3, cy - kMark / 2 - 3, kMarkLeft + kMark + 3, cy + kMark / 2 + 3}, Act::Close});
-        L.hits.push_back({{0, top, L.w, top + headerH}, Act::Header});
-        if (view == View::Pill) return L;
+        float reach = head.mark / 2 + 3;
+        L.hits.push_back({{head.markX - reach, head.y - reach, head.markX + reach, head.y + reach}, Act::Close});
+        if (view == View::Pill) {
+            if (c.openable || ask) L.hits.push_back({{0, 0, L.w, kPillH}, Act::Header});
+            return L;
+        }
+        if (c.openable || ask) L.hits.push_back({{0, head.y - reach, L.w, head.y + reach}, Act::Header});
 
         // The body under the header comes out of a blur as the card opens, and goes back into it as it folds.
-        float y = top + headerH + 6;
+        float y = z.body;
         float shown = std::clamp((m.open - 0.35f) / 0.65f, 0.0f, 1.0f);
+        const size_t body = L.hits.size();
         Faded(shown, 0, kOpenBlur * (1 - shown), [&] {
-            // The model and the step.
-            int n = int(c.steps.size());
-            std::wstring step = c.phase == Phase::Done || c.phase == Phase::Stopped
-                                    ? (ko ? Num(n) + L"단계" : Num(n) + (n == 1 ? L" step" : L" steps"))
-                                    : (ko ? L"단계 " + Num(std::max(n, 1)) : L"Step " + Num(std::max(n, 1)));
-            if (dc_) {
-                float stepW = TextW(step, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
-                Text(c.model, kPad, y, L.w - 2 * kPad - stepW - 8, 16, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, p.faint);
-                Text(step, L.w - kPad - stepW, y, stepW + 1, 16, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, p.faint, true);
-            }
-            y += 16 + 7;
-            if (dc_) Bar(c, kPad, y, L.w - 2 * kPad, now, m);
-            y += 3 + 10;
-
-            // A sub's request or question: a line saying whose it is, over it.
-            std::wstring whose = SubLine(c, ask);
-            if (!whose.empty()) {
-                if (dc_) {
-                    Glyph(IconGlyph(Icon::Agent), kPad - 1, y + 1, 16, 16, p.faint, 12);
-                    Text(whose, kPad + 20, y, L.w - 2 * kPad - 20, 18, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, p.faint);
+            const bool request = phase == Phase::Approve && ask && ask->questions.empty();
+            y = Group(y, L, asking, true, false, [&](Laid&, float at) { return TaskLine(c, ask, at, L.w, now, m); });
+            y += z.between;
+            y = Group(y, L, asking, false, true, [&](Laid& laid, float at) {
+                // A sub's request or question: a line saying whose it is, over it.
+                std::wstring whose = SubLine(c, ask);
+                if (!whose.empty()) {
+                    if (dc_) {
+                        Glyph(IconGlyph(Icon::Agent), z.side, at + 1, kIcon, kIcon, p.look.faint, 12);
+                        Text(whose, z.side + 22, at, L.w - 2 * z.side - 22, 18, 12, DWRITE_FONT_WEIGHT_NORMAL,
+                             p.look.faint);
+                    }
+                    at += 18 + 4;
                 }
-                y += 18 + 4;
-            }
-            if (phase == Phase::Approve && ask && !ask->questions.empty()) {
-                y = Questions(*ask, y, L);
-            } else if (phase == Phase::Approve && ask) {
-                y = Request(*ask, y, L.w);
-            } else {
-                y = Rows(c, y, L.w, now, m);
-            }
+                if (request) return Request(*ask, at, L.w);
+                if (phase == Phase::Approve && ask) return Questions(*ask, at, laid);
+                return Rows(c, at, L.w, now, m);
+            });
 
             // The buttons: changing, the new ones come up out of a blur as the old ones go up into one.
-            y += 6;
-            if (m.say < 1 && m.sayWas && SayMorph(L, y, c, ask, m)) {
-                // 보내기's own change (SayMorph drew it).
+            if (!c.openable && !ask && c.note.empty()) return;
+            y += z.buttonGap;
+            if (auto said = m.say < 1 && m.sayWas ? SayMorph(L, y, c, ask, m) : std::nullopt) {
+                y = *said;  // 보내기's own change (SayMorph drew it)
             } else if (m.buttons < 1 && m.buttonsWas) {
                 float k = Settle(m.buttons);
                 Phase was = m.buttonsAsk ? Phase::Approve : m.buttonsWas->phase;
                 Laid gone;  // the buttons going answer no clicks
                 gone.w = L.w;
                 Faded(1 - k, -kButtonRise * k, kButtonBlur * k, [&] { Buttons(gone, y, was, *m.buttonsWas, m.buttonsAsk); });
-                Faded(k, kButtonRise * (1 - k), kButtonBlur * (1 - k), [&] { Buttons(L, y, phase, c, ask); });
+                float under = y;
+                const size_t coming = L.hits.size();
+                Faded(k, kButtonRise * (1 - k), kButtonBlur * (1 - k), [&] { under = Buttons(L, y, phase, c, ask); });
+                Drawn(L, coming, k, kButtonRise * (1 - k));
+                y = under;
             } else {
-                Buttons(L, y, phase, c, ask);
+                y = Buttons(L, y, phase, c, ask);
             }
         });
-        L.h = y + kBtnH + 12;
+        Drawn(L, body, shown, 0);
+        L.h = y + z.bottom;
         return L;
     }
 
@@ -501,7 +505,7 @@ public:
         if (c.composing) return 4;
         if (!c.note.empty()) return 5;
         // Stop stops the turn: none once it is over, though its subs work on.
-        return (phase == Phase::Work && c.stoppable && !c.turnEnd ? 3 : 0) + (c.canSay ? 8 : 0);
+        return (c.openable ? 0 : 16) + (phase == Phase::Work && c.stoppable && !c.turnEnd ? 3 : 0) + (c.canSay ? 8 : 0);
     }
 
     // Whether the mark carries the dot of a session waiting for the person.
@@ -517,30 +521,52 @@ public:
         return c.composing ? c.subAsk : std::wstring();
     }
 
+    // How high the line of the task is, with the gauge under it.
+    static float TaskH(const Palette& p) {
+        const Measures& z = p.size;
+        return z.task.line + z.gaugeGap + kRuler;
+    }
+
+    // A short command starts past the terminal glyph, never to the left of the steps' words.
+    static float CommandX(const Measures& z) {
+        float x = z.side + z.request.x;
+        return std::max(z.rowX, x + kButtonGlyph + kGlyphGap);
+    }
+
     // The headline's words alone at (0, 0), as Run draws them in Laid::title (the window's light, drawn bright).
-    void Words(ID2D1DeviceContext* dc, const Palette& p, const std::wstring& s, float w, float h, uint32_t argb) {
+    void Words(ID2D1DeviceContext* dc, const Palette& p, const Laid& at, uint32_t argb) {
         dc_ = dc;
         p_ = &p;
         alpha_ = 1;
-        dc_->CreateSolidColorBrush(D2D1::ColorF(0, 0), brush_.ReleaseAndGetAddressOf());
-        dc_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        Text(s, 0, 0, w, h, 13, DWRITE_FONT_WEIGHT_NORMAL, argb);
+        Begin();
+        Text(at.titleText, 0, 0, at.title.right - at.title.left, at.title.bottom - at.title.top, at.titleSize,
+             WeightOf(p.size.title), argb);
+        dc_ = nullptr;
+    }
+
+    // The shadows a card w × h throws, drawn round it at the dc's transform: for a picture of a card outside the
+    // window, which has composition cast them.
+    void Shadows(ID2D1DeviceContext* dc, const Palette& p, float w, float h, float radius) {
+        dc_ = dc;
+        p_ = &p;
+        alpha_ = 1;
+        Begin();
+        for (const bloom::Cast& cast : {p.look.wide, p.look.foot}) Outside({0, 0, w, h}, radius, cast);
         dc_ = nullptr;
     }
 
     // Every pill as wide as `w` (pill.width = same: an open card's width, so opening one changes only its height; a
-    // row's kRowPillW); 0: a pill is as wide as its words (kPillMinW to kCardW).
+    // row's kRowPillW); 0: a pill is as wide as its words (kPillMinW to a card's width).
     void SamePill(float w) { samePill_ = w; }
     // A folded card as its mark alone, in a circle (pill.width = icon): no words and no clock until it opens.
     void IconPill(bool on) { iconPill_ = on; }
 
-    // Lets go of what it keeps between draws (text formats, the round stroke, 이슬's rim): a lost device, made again
-    // as needed.
+    // Lets go of what it keeps between draws, all made again as needed: after a lost device.
     void Reset() {
         formats_.clear();
         round_.Reset();
-        rim_.Reset();
-        rimDevice_.Reset();
+        cuts_.clear();
+        Forget();
     }
 
 private:
@@ -549,31 +575,49 @@ private:
     ComPtr<IDWriteFontFallback> fallback_;
     ComPtr<IDWriteTypography> tabular_;
     ComPtr<ID2D1SolidColorBrush> brush_;
-    // 이슬's rim (DewBody), kept between draws: the brush for its three stops on the device it was made on.
-    ComPtr<ID2D1LinearGradientBrush> rim_;
-    ComPtr<ID2D1Device> rimDevice_;
-    uint32_t rimStops_[3] = {};
-    // 이슬's slivers (Sliver), kept by size: a card draws the same few on every frame.
-    struct KeptSliver {
-        float w, h, radius, dy;
-        ComPtr<ID2D1PathGeometry> shape;
+
+    // Kept between draws, as a card draws the same few on every frame. What a device made (gradients, shadows) goes
+    // with it (Begin); a list that a shape changing its size on every frame fills up starts over.
+    static constexpr size_t kKept = 48;
+    ComPtr<ID2D1Device> device_;
+    struct KeptGradient {
+        std::vector<bloom::Rim> stops;
+        ComPtr<ID2D1LinearGradientBrush> brush;
     };
-    std::vector<KeptSliver> slivers_;
+    std::vector<KeptGradient> gradients_;
+    // All that lies round a rounded rectangle at (0, 0).
+    struct KeptCut {
+        float w, h, radius;
+        ComPtr<ID2D1Geometry> shape;
+    };
+    std::vector<KeptCut> cuts_;
+    // A soft shadow of a rounded rectangle at (0, 0), as a picture: its place, and how much of each end is its own.
+    // What lies between the ends is the same all along, so a long shape's picture is a short one's drawn stretched.
+    struct KeptCast {
+        float w, h, radius;
+        bloom::Cast cast;
+        ComPtr<ID2D1Bitmap> picture;
+        float left, top, width, height;
+        float end;
+    };
+    std::vector<KeptCast> casts_;
+
     ID2D1DeviceContext* dc_ = nullptr;
     const Palette* p_ = nullptr;
     Pointer ptr_;
     bool ko_ = true;
-    float samePill_ = kCardW;
+    float samePill_ = bloom::LookFor(Style::kDefault, true).size.window;
     bool iconPill_ = false;
     float alpha_ = 1;  // every colour's opacity, for a part fading (Faded)
     // The buttons' row drawn round 보내기 growing into the box (SayMorph): without the button it grows from, each of
     // the others shrunk about its middle by `shrink_`.
     Act skip_ = Act::None;
     float shrink_ = 1;
-    const wchar_t* icons_;
-    const wchar_t* mono_;
-    ComPtr<ID2D1PathGeometry> claude_;  // kClaudeMark, made at the first draw
-    ComPtr<ID2D1StrokeStyle> round_;    // round caps and joins, made at the first use (Round)
+    const wchar_t *icons_, *codeFont_;
+    static constexpr const wchar_t* kWordFont = L"Segoe UI";
+    ComPtr<ID2D1PathGeometry> claude_;  // kClaudeLogo, made at the first draw
+    ComPtr<ID2D1PathGeometry> openAi_;
+    ComPtr<ID2D1StrokeStyle> round_;  // round caps and joins, made at the first use (RoundEnds)
     // Text formats as Format makes them, kept: a card is laid out and drawn many times with the same few. A wrapping
     // one and a centred one are formats of their own (each is set once, when made); `dots` is the ellipsis for the
     // plain one's layouts.
@@ -589,6 +633,25 @@ private:
     };
     std::deque<Kept> formats_;  // (a deque: a Kept stays where it is as more come)
 
+    // The start of a drawing: the brush for flat colours, and what another device made forgotten.
+    void Begin() {
+        ComPtr<ID2D1Device> device;
+        dc_->GetDevice(&device);
+        if (device != device_) {
+            Forget();
+            device_ = device;
+        }
+        HRESULT hr = dc_->CreateSolidColorBrush(D2D1::ColorF(0, 0), brush_.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) throw DrawFailed(hr);  // everything is drawn with it
+        dc_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+
+    void Forget() {
+        gradients_.clear();
+        casts_.clear();
+        device_.Reset();
+    }
+
     // ---- words ----
 
     std::wstring Headline(const Card& c, const Ask* ask, Phase phase) const {
@@ -598,17 +661,20 @@ private:
                 return ask->questions.size() == 1 ? Tr(ko, L"하위의 질문", L"Question from subtask")
                                                   : Tr(ko, L"하위의 질문 " + Num(ask->questions.size()) + L"개",
                                                        Num(ask->questions.size()) + L" questions from subtask");
-            if (!ask->questions.empty())
-                return ask->questions.size() == 1 ? Tr(ko, L"Claude의 질문", L"Question from Claude")
-                                                  : Tr(ko, L"Claude의 질문 " + Num(ask->questions.size()) + L"개",
-                                                       Num(ask->questions.size()) + L" questions from Claude");
-            return Tr(ko, L"승인 요청 · ", L"Approval request · ") + ask->tool;
+            if (!ask->questions.empty()) {
+                std::wstring who = c.company == "codex" ? L"Codex" : c.company == "omp" ? L"omp" : L"Claude";
+                return ask->questions.size() == 1 ? Tr(ko, who + L"의 질문", L"Question from " + who)
+                                                  : Tr(ko, who + L"의 질문 " + Num(ask->questions.size()) + L"개",
+                                                       Num(ask->questions.size()) + L" questions from " + who);
+            }
+            if (IsCommand(*ask)) return Tr(ko, L"명령을 실행해도 될까요", L"Run this command?");
+            return Tr(ko, ask->tool + L" 도구 사용을 허용할까요", L"Allow the " + ask->tool + L" tool?");
         }
         // The turn is over but subs it started still work: the card works on (WorkOn), or stays stopped, saying so.
         if (int subs = SubsAtWork(c); c.turnEnd && subs > 0 && phase != Phase::Ask) {
             std::wstring n = Num(subs);
             std::wstring en = n + (subs == 1 ? L" subtask running" : L" subtasks running");
-            return phase == Phase::Stopped ? Tr(ko, L"중단됨 · 하위 " + n + L"개 진행 중", L"Stopped \x00B7 " + en)
+            return phase == Phase::Stopped ? Tr(ko, L"중단됨, 하위 " + n + L"개 진행 중", L"Stopped, " + en)
                                            : Tr(ko, L"하위 " + n + L"개 진행 중", en);
         }
         if (phase == Phase::Done) {
@@ -616,10 +682,11 @@ private:
             Ms took = std::max(c.turnEnd.value_or(c.turnStart), c.subsEnd) - c.turnStart;
             std::wstring done = Tr(ko, Duration(true, took, true) + L" 만에 완료", L"Completed in " + Duration(false, took, true));
             if (c.filesChanged > 0)
-                done += Tr(ko, L" · 파일 " + Num(c.filesChanged) + L"개 바뀜",
-                           L" · " + Num(c.filesChanged) + (c.filesChanged == 1 ? L" file changed" : L" files changed"));
+                done += Tr(ko, L", 파일 " + Num(c.filesChanged) + L"개 바뀜",
+                           L", " + Num(c.filesChanged) + (c.filesChanged == 1 ? L" file changed" : L" files changed"));
             return done;
         }
+        if (c.failed) return Tr(ko, L"실패", L"Failed");
         if (phase == Phase::Stopped) return Tr(ko, L"중단됨", L"Stopped");
         const Step* s = Under(c);
         // Claude Code waits for the person in its own window (a permission Bloom did not pass on).
@@ -629,28 +696,101 @@ private:
         return Tr(ko, L"생각하는 중…", L"Thinking…");
     }
 
-    // The icon after the mark: what is under way, or the tool asking. None once the turn is over (the mark says it).
+    // The icon before the headline: what is under way. None beside what is asked, nor once the turn is over (the mark
+    // says it).
     static std::optional<Icon> HeadIcon(const Card& c, const Ask* ask, Phase phase) {
-        if (phase == Phase::Approve && ask) {
-            std::string tool(ask->tool.begin(), ask->tool.end());
-            return ask->questions.empty() ? KindOf(tool) : Icon::Question;
-        }
-        if (phase == Phase::Done || phase == Phase::Stopped) return std::nullopt;
+        if ((phase == Phase::Approve && ask) || phase == Phase::Done || phase == Phase::Stopped) return std::nullopt;
         if (c.turnEnd && SubsAtWork(c) > 0) return Icon::Agent;  // "하위 2개 진행 중"
         if (const Step* s = Under(c)) return s->icon;
         return Icon::Think;
     }
 
-    // Where the headline's words start: after the mark, and after the icon when there is one.
-    static float TitleX(const Card& c, const Ask* ask, Phase phase) {
-        return kMarkLeft + kMark + 9 + (HeadIcon(c, ask, phase) ? 16 + 7 : 0);
+    // Where the headline's words start: after the icon when there is one.
+    static float TitleX(const Head& head, const Card& c, const Ask* ask, Phase phase) {
+        return head.titleX + (HeadIcon(c, ask, phase) ? kIcon + 7 : 0);
     }
 
-    // The headline and the icon before it, its middle at `cy`, the words up to the clock at `clockX`.
-    void Title(const Card& c, const Ask* ask, Phase phase, float cy, float clockX, uint32_t ink) {
-        if (auto icon = HeadIcon(c, ask, phase)) Glyph(IconGlyph(*icon), kMarkLeft + kMark + 9, cy - 8, 16, 16, p_->dim, 14);
-        float x = TitleX(c, ask, phase);
-        Text(Headline(c, ask, phase), x, cy - 10, clockX - 10 - x, 20, 13, DWRITE_FONT_WEIGHT_NORMAL, ink);
+    // The headline and the icon before it, the words up to the clock at clockX.
+    void Title(const Head& head, const Card& c, const Ask* ask, Phase phase, float clockX, uint32_t ink) {
+        if (auto icon = HeadIcon(c, ask, phase))
+            Glyph(IconGlyph(*icon), head.titleX, head.y - kIcon / 2, kIcon, kIcon, p_->look.dim, 14);
+        const Type& title = p_->size.title;
+        const float x = TitleX(head, c, ask, phase);
+        Text(Headline(c, ask, phase), x, head.y - title.line / 2, clockX - 10 - x, title.line, title.size,
+             WeightOf(title), ink);
+    }
+
+    // A group of what is under the header, from `y`: the look's region under it, as round in the corners of all the
+    // groups together as the look wants it there (`first`, `last`: whether it has the upper ones, the lower ones), and
+    // what `lay` puts on it, which is given where to start and returns where it ended. Returns the group's lower edge.
+    template <class F>
+    float Group(float y, Laid& L, bool asking, bool first, bool last, F&& lay) {
+        const bloom::Look& k = p_->look;
+        const float gap = p_->size.edge, pad = p_->size.pad;
+        if (dc_ && !asking) {
+            Laid measured;
+            measured.w = L.w;
+            ID2D1DeviceContext* dc = std::exchange(dc_, nullptr);
+            const float bottom = lay(measured, y + pad) + pad;
+            dc_ = dc;
+            const D2D1_RECT_F r{gap, y, L.w - gap, bottom};
+            const float middle = std::round((y + bottom) / 2);
+            for (bool upper : {true, false}) {
+                dc_->PushAxisAlignedClip(
+                    {r.left - 1, upper ? r.top - 1 : middle, r.right + 1, upper ? middle : r.bottom + 1},
+                    D2D1_ANTIALIAS_MODE_ALIASED);
+                Plane(r, (upper ? first : last) ? k.corner.outer : k.corner.region, k.region);
+                dc_->PopAxisAlignedClip();
+            }
+        }
+        return lay(L, y + pad) + pad;
+    }
+
+    // The task, its step and the ruler. Under the pointer the tool and model share the task's line.
+    float TaskLine(const Card& c, const Ask* ask, float y, float w, Ms now, const Motion& m) {
+        const Palette& p = *p_;
+        const bloom::Look& k = p.look;
+        const Measures& z = p.size;
+        const float bottom = y + TaskH(p);
+        if (!dc_) return bottom;
+        constexpr float kApart = 12;
+        const Pieces steps = PiecesOf(c, now, m);
+        float start = z.side, end = w - z.side;
+        Gauge(steps, start, y + z.task.line + z.gaugeGap, end - start);
+        const float middle = y + z.task.line / 2;
+
+        int n = int(c.steps.size());
+        std::wstring step = Over(c) ? (ko_ ? Num(n) + L"단계" : Num(n) + (n == 1 ? L" step" : L" steps"))
+                                    : (ko_ ? L"단계 " + Num(std::max(n, 1)) : L"Step " + Num(std::max(n, 1)));
+        constexpr float kStepH = 30;
+        if (auto l = Layout(step, 4000, kStepH, z.small, DWRITE_FONT_WEIGHT_NORMAL, true)) {
+            DWRITE_TEXT_METRICS size{};
+            l->GetMetrics(&size);
+            end -= std::ceil(size.widthIncludingTrailingWhitespace);
+            Color(k.faint);
+            dc_->DrawTextLayout({end, middle - kStepH / 2}, l.Get(), brush_.Get());
+            end -= kApart;
+        }
+        std::wstring task = c.title.empty() ? c.model : c.title;
+        if (ptr_.on) {
+            std::wstring more;
+            auto add = [&](const std::wstring& s) {
+                if (!s.empty()) more += (more.empty() ? L"" : L", ") + s;
+            };
+            if (ask && ask->questions.empty()) add(ask->tool);
+            if (!c.title.empty()) add(c.model);
+            if (!c.statusFiles && c.context)
+                add(Num(std::llround(*c.context)) + L"%");
+            else if (c.contextTokens > 0)
+                add(Num(c.contextTokens) + Tr(ko_, L" 토큰", L" tokens"));
+            if (!more.empty()) {
+                float mw = std::min(TextW(more, z.small, DWRITE_FONT_WEIGHT_NORMAL, true), (end - start) * 0.75f);
+                Text(more, end - mw, y, mw + 1, z.task.line, z.small, DWRITE_FONT_WEIGHT_NORMAL, k.faint, true);
+                end -= mw + kApart;
+            }
+        }
+        Text(task, start, y, end - start, z.task.line, z.task.size, DWRITE_FONT_WEIGHT_NORMAL, k.dim);
+        return bottom;
     }
 
     // Segoe Fluent Icons (the same code points in Segoe MDL2 Assets).
@@ -722,105 +862,205 @@ private:
         dc_->FillRoundedRectangle({r, radius, radius}, brush_.Get());
     }
 
-    // The body: the surface and its hairline edge.
-    void Body(float w, float h, float radius) {
-        if (p_->dew) return DewBody(w, h, radius);
-        D2D1_ROUNDED_RECT rr{{0.5f, 0.5f, w - 0.5f, h - 0.5f}, radius - 0.5f, radius - 0.5f};
-        Color(p_->surface);
-        dc_->FillRoundedRectangle(rr, brush_.Get());
-        Color(p_->line);
-        dc_->DrawRoundedRectangle(rr, brush_.Get(), 1);
+    // A gradient's brush, its stops' places still to be set (none when it can't be made).
+    ComPtr<ID2D1LinearGradientBrush> Gradient(const std::vector<bloom::Rim>& stops) {
+        std::vector<D2D1_GRADIENT_STOP> ramp;
+        for (const bloom::Rim& s : stops) ramp.push_back({s.at, si::draw_impl::Color(s.colour)});
+        ComPtr<ID2D1GradientStopCollection> made;
+        ComPtr<ID2D1LinearGradientBrush> brush;
+        if (SUCCEEDED(dc_->CreateGradientStopCollection(ramp.data(), UINT32(ramp.size()), &made)))
+            dc_->CreateLinearGradientBrush({{0, 0}, {0, 1}}, made.Get(), &brush);
+        return brush;
     }
 
-    // 이슬's body: the frost to the card's very edge and a rim inside it, bright along the top and fading down. The
-    // dark line outside and the shadows are the window's (they lie past the picture). The frost is a plain rectangle:
-    // whoever shows the picture cuts it to the card's shape (the window's clip, which cuts the glass under it too, so
-    // frost and glass thin out together along a corner).
-    void DewBody(float w, float h, float radius) {
-        Color(p_->surface);
-        dc_->FillRectangle({0, 0, w, h}, brush_.Get());
-        if (ID2D1Brush* rim = Rim(h))
-            dc_->DrawRoundedRectangle({{0.5f, 0.5f, w - 0.5f, h - 0.5f}, radius - 0.5f, radius - 0.5f}, rim, 1);
-    }
-
-    // The rim's brush down a body `h` tall: made once for the palette's three stops (and the dc's device), then only
-    // stretched to the height.
-    ID2D1Brush* Rim(float h) {
-        const uint32_t stops[3] = {p_->rimTop, p_->rimMid, p_->rimBottom};
-        ComPtr<ID2D1Device> device;
-        dc_->GetDevice(&device);
-        if (!rim_ || device != rimDevice_ || !std::equal(stops, stops + 3, rimStops_)) {
-            const D2D1_GRADIENT_STOP ramp[] = {{0, si::draw_impl::Color(stops[0])},
-                                               {dew::kRimMidAt, si::draw_impl::Color(stops[1])},
-                                               {1, si::draw_impl::Color(stops[2])}};
-            ComPtr<ID2D1GradientStopCollection> made;
-            rim_.Reset();
-            if (FAILED(dc_->CreateGradientStopCollection(ramp, 3, &made)) ||
-                FAILED(dc_->CreateLinearGradientBrush({{0, 0}, {0, h}}, made.Get(), &rim_)))
-                return nullptr;
-            rimDevice_ = device;
-            std::copy(stops, stops + 3, rimStops_);
+    // The brush for colours running down from `top` to `bottom` (the flat colours' brush when they are one, or the
+    // gradient can't be made).
+    ID2D1Brush* Down(const std::vector<bloom::Rim>& stops, float top, float bottom) {
+        auto same = [](const bloom::Rim& a, const bloom::Rim& b) { return a.at == b.at && a.colour == b.colour; };
+        auto other = [&](const bloom::Rim& s) { return s.colour != stops[0].colour; };
+        if (std::any_of(stops.begin(), stops.end(), other)) {
+            auto kept = std::find_if(gradients_.begin(), gradients_.end(), [&](const KeptGradient& k) {
+                return std::equal(k.stops.begin(), k.stops.end(), stops.begin(), stops.end(), same);
+            });
+            if (kept == gradients_.end())
+                if (auto brush = Gradient(stops)) {
+                    if (gradients_.size() >= kKept) gradients_.clear();
+                    gradients_.push_back({stops, brush});
+                    kept = gradients_.end() - 1;
+                }
+            if (kept != gradients_.end()) {
+                kept->brush->SetStartPoint({0, top});
+                kept->brush->SetEndPoint({0, bottom});
+                kept->brush->SetOpacity(alpha_);
+                return kept->brush.Get();
+            }
         }
-        rim_->SetEndPoint({0, h});
-        rim_->SetOpacity(alpha_);
-        return rim_.Get();
+        Color(stops[0].colour);
+        return brush_.Get();
     }
 
-    // A raised control's edge (a button, the box to type in): a hairline round it. 이슬 has no outline: a light along
-    // its top, and `argb` round it only as far as it is opaque (the box that has the keys).
-    void ControlEdge(D2D1_RECT_F r, float radius, uint32_t argb) {
-        if (p_->dew) {
-            Sliver(r, radius, 1, p_->ctlTop);
-            if (!(argb >> 24)) return;
+    // The card's ground, its glass's tint or the solid panel, and the line inside its outline.
+    void Body(float w, float h, float radius, bool asking = false) {
+        const bloom::Look& k = p_->look;
+        dc_->FillRectangle({0, 0, w, h}, Down(bloom::FillStops(p_->Glass() ? k.panel : k.solid), 0, h));
+        if (asking) {
+            // One surface under the header, the question and its actions, even where leadPane is transparent.
+            const bloom::Fill pane{bloom::Joined(k.leadPane, k.region.fill.top),
+                                   bloom::Joined(k.leadPane, k.region.fill.bottom)};
+            dc_->FillRectangle({0, 0, w, h}, Down(bloom::FillStops(pane), 0, h));
         }
-        Color(argb);
-        dc_->DrawRoundedRectangle({{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f}, radius - 0.5f, radius - 0.5f},
-                                  brush_.Get(), 1);
+        Edge({0, 0, w, h}, radius, bloom::RimStops(k, h, radius));
     }
 
-    // 이슬's filled part (a primary button, a picked choice): a light along its top and a shade along its bottom.
-    void FilledEdge(D2D1_RECT_F r, float radius) {
-        if (!p_->dew) return;
-        Sliver(r, radius, 1, p_->selTop);
-        Sliver(r, radius, -1, p_->selBottom);
+    // The places from the `from`th on, as Faded draws what is there: `dy` lower and at `alpha`.
+    static void Drawn(Laid& L, size_t from, float alpha, float dy) {
+        for (size_t i = from; i < L.hits.size(); i++) {
+            L.hits[i].seen *= alpha;
+            L.hits[i].r.top += dy, L.hits[i].r.bottom += dy;
+        }
     }
 
-    // The sliver of the rounded `r` that the same shape `dy` lower leaves uncovered: a line one DIP thick along its
-    // top edge (`dy` 1) or its bottom edge (-1), following the corners.
-    void Sliver(D2D1_RECT_F r, float radius, float dy, uint32_t argb) {
-        ID2D1Geometry* sliver = SliverShape(r.right - r.left, r.bottom - r.top, radius, dy);
-        if (!sliver) return;
-        D2D1_MATRIX_3X2_F was;
-        dc_->GetTransform(&was);
-        dc_->SetTransform(D2D1::Matrix3x2F::Translation(r.left, r.top) * was);
-        Color(argb);
-        dc_->FillGeometry(sliver, brush_.Get());
-        dc_->SetTransform(was);
+    // Something that lies on the card, as its look has it: its shadows round it, its fill (`over` instead: the one it
+    // has under the pointer), then the line inside its edge.
+    void Plane(D2D1_RECT_F r, float radius, const bloom::Surface& s, const bloom::Fill* over = nullptr) {
+        const float w = r.right - r.left, h = r.bottom - r.top;
+        if (w <= 0 || h <= 0) return;
+        radius = std::min({radius, w / 2, h / 2});
+        for (const bloom::Cast& c : s.outside) Outside(r, radius, c);
+        dc_->FillRoundedRectangle({r, radius, radius}, Down(bloom::FillStops(over ? *over : s.fill), r.top, r.bottom));
+        if (s.Lined()) Edge(r, radius, bloom::RimStops(s.rim, h, radius));
     }
 
-    // ... its shape at (0, 0), kept (slivers_): the few sizes a card has are made once. A shape whose size changes
-    // every frame (보내기 growing into the box) would fill the list, so a full list starts over.
-    ID2D1Geometry* SliverShape(float w, float h, float radius, float dy) {
-        for (const KeptSliver& k : slivers_)
-            if (k.w == w && k.h == h && k.radius == radius && k.dy == dy) return k.shape.Get();
-        ComPtr<ID2D1RoundedRectangleGeometry> shape, moved;
-        ComPtr<ID2D1PathGeometry> sliver;
+    // A line 1 DIP thick just inside the edge, its colours from the shape's top to its bottom.
+    void Edge(D2D1_RECT_F r, float radius, const std::vector<bloom::Rim>& stops) {
+        ID2D1Brush* brush = Down(stops, r.top, r.bottom);
+        float in = std::max(radius - 0.5f, 0.0f);
+        dc_->DrawRoundedRectangle({{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f}, in, in}, brush, 1);
+    }
+
+    // The shadow `r` throws, round it only: nothing darkens what shows through it.
+    void Outside(D2D1_RECT_F r, float radius, const bloom::Cast& c) {
+        if (!(c.colour >> 24)) return;
+        ID2D1Geometry* shape = Around(r.right - r.left, r.bottom - r.top, radius);
+        if (!shape) return;
+        dc_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), shape, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                              D2D1::Matrix3x2F::Translation(r.left, r.top)),
+                       nullptr);
+        Shade(r, radius, c);
+        dc_->PopLayer();
+    }
+
+    // All that lies round the rounded rectangle w × h at (0, 0), kept (cuts_).
+    ID2D1Geometry* Around(float w, float h, float radius) {
+        for (const KeptCut& k : cuts_)
+            if (k.w == w && k.h == h && k.radius == radius) return k.shape.Get();
+        constexpr float kFar = 400;  // past any shadow
+        ComPtr<ID2D1RoundedRectangleGeometry> own;
+        ComPtr<ID2D1RectangleGeometry> all;
+        ComPtr<ID2D1PathGeometry> path;
         ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(d2d_->CreateRoundedRectangleGeometry({{0, 0, w, h}, radius, radius}, &shape)) ||
-            FAILED(d2d_->CreateRoundedRectangleGeometry({{0, dy, w, h + dy}, radius, radius}, &moved)) ||
-            FAILED(d2d_->CreatePathGeometry(&sliver)) || FAILED(sliver->Open(&sink)))
+        if (FAILED(d2d_->CreateRoundedRectangleGeometry({{0, 0, w, h}, radius, radius}, &own)) ||
+            FAILED(d2d_->CreateRectangleGeometry({-kFar, -kFar, w + kFar, h + kFar}, &all)) ||
+            FAILED(d2d_->CreatePathGeometry(&path)) || FAILED(path->Open(&sink)))
             return nullptr;
-        HRESULT hr = shape->CombineWithGeometry(moved.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
+        HRESULT hr = all->CombineWithGeometry(own.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
         if (FAILED(sink->Close()) || FAILED(hr)) return nullptr;
-        if (slivers_.size() >= kSliversKept) slivers_.clear();
-        slivers_.push_back({w, h, radius, dy, sliver});
-        return slivers_.back().shape.Get();
+        if (cuts_.size() >= kKept) cuts_.clear();
+        cuts_.push_back({w, h, radius, path});
+        return cuts_.back().shape.Get();
     }
-    static constexpr size_t kSliversKept = 48;
+
+    // The picture of the shadow `r` throws, at its place.
+    void Shade(D2D1_RECT_F r, float radius, const bloom::Cast& c) {
+        const float w = r.right - r.left;
+        const KeptCast* k = CastOf(w, r.bottom - r.top, radius, c);
+        if (!k) return;
+        // The ends as they are, the part between them stretched over what the shape has more. Drawn without softened
+        // edges, so that no seam shows between the parts.
+        const float x = r.left + k->left, y = r.top + k->top, more = w - k->w;
+        D2D1_ANTIALIAS_MODE was = dc_->GetAntialiasMode();
+        dc_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        auto part = [&](float from, float to, float at, float till) {
+            D2D1_RECT_F dst{x + at, y, x + till, y + k->height}, src{from, 0, to, k->height};
+            dc_->DrawBitmap(k->picture.Get(), &dst, alpha_, D2D1_INTERPOLATION_MODE_LINEAR, &src);
+        };
+        if (more <= 0) {
+            part(0, k->width, 0, k->width);
+        } else {
+            part(0, k->end, 0, k->end);
+            part(k->end, k->width - k->end, k->end, k->width - k->end + more);
+            part(k->width - k->end, k->width, k->width - k->end + more, k->width + more);
+        }
+        dc_->SetAntialiasMode(was);
+    }
+
+    // ... made once for a height and corner: how much of each pixel the shape covers, blurred along both ways.
+    const KeptCast* CastOf(float w, float h, float radius, const bloom::Cast& c) {
+        const float past = std::ceil(c.blur * 1.5f) + 1;  // three deviations
+        const float grow = c.spread;
+        const float r = std::max(0.0f, radius + grow), end = std::ceil(2 * past + r);
+        const float reach = past + grow;  // from the shape's edge to the picture's
+        const float all = w + 2 * reach, enough = 2 * end + 2;
+        if (all > enough) w -= all - enough;
+        for (const KeptCast& k : casts_)
+            if (k.w == w && k.h == h && k.radius == radius && k.cast.down == c.down && k.cast.blur == c.blur &&
+                k.cast.spread == c.spread && k.cast.colour == c.colour)
+                return &k;
+        if (w + 2 * grow <= 0 || h + 2 * grow <= 0) return nullptr;  // smaller than nothing: no shadow
+
+        const float dense = c.blur < 8 ? 2.0f : 1.0f;  // pixels a DIP: a small blur needs more
+        const float left = -reach, top = -reach + c.down;
+        const int pw = int(std::ceil((w + 2 * reach) * dense)), ph = int(std::ceil((h + 2 * reach) * dense));
+        const float halfW = w / 2 + grow, halfH = h / 2 + grow, round = std::min({r, halfW, halfH});
+        std::vector<float> cover(size_t(pw) * ph), line(size_t(std::max(pw, ph)));
+        for (int y = 0; y < ph; y++)
+            for (int x = 0; x < pw; x++) {
+                float dx = std::fabs(left + (x + 0.5f) / dense - w / 2) - (halfW - round);
+                float dy = std::fabs(top + (y + 0.5f) / dense - h / 2 - c.down) - (halfH - round);
+                float away =
+                    std::min(std::max(dx, dy), 0.0f) + std::hypot(std::max(dx, 0.0f), std::max(dy, 0.0f)) - round;
+                cover[size_t(y) * pw + x] = std::clamp(0.5f - away * dense, 0.0f, 1.0f);
+            }
+        const float deviation = c.blur / 2 * dense;
+        const int span = int(std::ceil(3 * deviation));
+        std::vector<float> weight(size_t(span) + 1);
+        float sum = 0;
+        for (int i = 0; i <= span; i++) {
+            weight[i] = std::exp(-float(i * i) / (2 * deviation * deviation));
+            sum += i ? 2 * weight[i] : weight[i];
+        }
+        auto blur = [&](size_t start, size_t step, int n) {
+            for (int i = 0; i < n; i++) line[i] = cover[start + i * step];
+            for (int i = 0; i < n; i++) {
+                float v = line[i] * weight[0];
+                for (int j = 1; j <= span; j++)
+                    v += weight[j] * ((i >= j ? line[i - j] : 0) + (i + j < n ? line[i + j] : 0));
+                cover[start + i * step] = v / sum;
+            }
+        };
+        if (span > 0) {
+            for (int y = 0; y < ph; y++) blur(size_t(y) * pw, 1, pw);
+            for (int x = 0; x < pw; x++) blur(size_t(x), size_t(pw), ph);
+        }
+        std::vector<uint32_t> pixels(cover.size());
+        const float strength = float(c.colour >> 24) / 255;
+        for (size_t i = 0; i < cover.size(); i++) {
+            float a = strength * std::clamp(cover[i], 0.0f, 1.0f);
+            uint32_t out = uint32_t(std::lround(255 * a)) << 24;
+            for (int s = 0; s < 24; s += 8) out |= uint32_t(std::lround(float((c.colour >> s) & 0xFF) * a)) << s;
+            pixels[i] = out;
+        }
+        ComPtr<ID2D1Bitmap> picture;
+        D2D1_BITMAP_PROPERTIES as{{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96 * dense, 96 * dense};
+        if (FAILED(dc_->CreateBitmap(D2D1::SizeU(pw, ph), pixels.data(), UINT32(pw) * 4, as, &picture))) return nullptr;
+        if (casts_.size() >= kKept) casts_.clear();
+        casts_.push_back({w, h, radius, c, picture, left, top, pw / dense, ph / dense, end});
+        return &casts_.back();
+    }
 
     // The format for the words (kept: formats_). Plain: one line, centred in its height; Wrap: lines wrapped from the
     // top; Centre: plain and centred across too (a glyph).
-    Kept* Format(float size, DWRITE_FONT_WEIGHT weight, const wchar_t* family = L"Segoe UI", Fmt kind = Fmt::Plain) {
+    Kept* Format(float size, DWRITE_FONT_WEIGHT weight, const wchar_t* family = kWordFont, Fmt kind = Fmt::Plain) {
         for (Kept& k : formats_)
             if (k.size == size && k.weight == weight && k.kind == kind && k.family == family) return &k;
         ComPtr<IDWriteTextFormat> f;
@@ -840,9 +1080,15 @@ private:
         return &formats_.back();
     }
 
-    ComPtr<IDWriteTextLayout> Layout(const std::wstring& s, float w, float h, float size, DWRITE_FONT_WEIGHT weight,
-                                     bool tabular, bool wrap = false, const wchar_t* family = L"Segoe UI") {
-        Kept* k = Format(size, weight, family, wrap ? Fmt::Wrap : Fmt::Plain);
+    ComPtr<IDWriteTextLayout> Layout(const std::wstring& s,
+                                     float w,
+                                     float h,
+                                     float size,
+                                     DWRITE_FONT_WEIGHT weight,
+                                     bool tabular,
+                                     bool wrap = false,
+                                     bool code = false) {
+        Kept* k = Format(size, weight, code ? codeFont_ : kWordFont, wrap ? Fmt::Wrap : Fmt::Plain);
         ComPtr<IDWriteTextLayout> l;
         if (!k) return l;
         dwrite_->CreateTextLayout(s.c_str(), UINT32(s.size()), k->f.Get(), std::max(w, 1.0f), std::max(h, 1.0f), &l);
@@ -860,6 +1106,10 @@ private:
         return l;
     }
 
+    static DWRITE_FONT_WEIGHT WeightOf(const Type& t) {
+        return t.strong ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+    }
+
     float TextW(const std::wstring& s, float size, DWRITE_FONT_WEIGHT weight, bool tabular = false) {
         auto l = Layout(s, 4000, 40, size, weight, tabular);
         DWRITE_TEXT_METRICS m{};
@@ -868,26 +1118,30 @@ private:
     }
 
     // The lines a text takes wrapped at `w`.
-    int Lines(const std::wstring& s, float w, float size, DWRITE_FONT_WEIGHT weight, const wchar_t* family = L"Segoe UI") {
+    int Lines(const std::wstring& s, float w, const Type& t) {
         if (s.empty()) return 0;
-        auto l = Layout(s, w, 4000, size, weight, false, true, family);
+        auto l = Layout(s, w, 4000, t.size, WeightOf(t), false, true, t.code);
         DWRITE_TEXT_METRICS m{};
         if (!l || FAILED(l->GetMetrics(&m))) return 1 << 20;
         return int(m.lineCount);
     }
 
     // The height a wrapped text takes, at most `lines` lines.
-    float TextH(const std::wstring& s, float w, float size, DWRITE_FONT_WEIGHT weight, int lines, float lineH) {
-        auto l = Layout(s, w, 4000, size, weight, false, true);
-        DWRITE_TEXT_METRICS m{};
-        if (!l || FAILED(l->GetMetrics(&m))) return lineH;
-        return std::min<float>(float(std::max<UINT32>(m.lineCount, 1)), float(lines)) * lineH;
+    float TextH(const std::wstring& s, float w, const Type& t, int lines) {
+        return float(std::clamp(Lines(s, w, t), 1, std::max(lines, 1))) * t.line;
     }
 
-    void Text(const std::wstring& s, float x, float y, float w, float h, float size, DWRITE_FONT_WEIGHT weight,
-              uint32_t argb, bool tabular = false, const wchar_t* family = L"Segoe UI") {
+    void Text(const std::wstring& s,
+              float x,
+              float y,
+              float w,
+              float h,
+              float size,
+              DWRITE_FONT_WEIGHT weight,
+              uint32_t argb,
+              bool tabular = false) {
         if (!dc_ || s.empty() || w <= 0) return;
-        auto l = Layout(s, w, h, size, weight, tabular, false, family);
+        auto l = Layout(s, w, h, size, weight, tabular);
         if (!l) return;
         Color(argb);
         dc_->DrawTextLayout({x, y}, l.Get(), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -895,18 +1149,21 @@ private:
 
     // Wrapped text in at most `lines` lines: a longer one ends in an ellipsis on its last line (Fits keeps Bloom's
     // request from needing more; a T3 session's question may).
-    void Wrapped(const std::wstring& s, float x, float y, float w, float size, DWRITE_FONT_WEIGHT weight, int lines,
-                 float lineH, uint32_t argb, const wchar_t* family = L"Segoe UI") {
+    void Wrapped(const std::wstring& s, float x, float y, float w, const Type& t, int lines, uint32_t argb) {
         if (!dc_ || s.empty() || lines <= 0) return;
-        auto l = Layout(s, w, lines * lineH + 1, size, weight, false, true, family);
+        auto l = Layout(s, w, lines * t.line + 1, t.size, WeightOf(t), false, true, t.code);
         if (!l) return;
-        DWRITE_LINE_SPACING_METHOD method = DWRITE_LINE_SPACING_METHOD_UNIFORM;
-        l->SetLineSpacing(method, lineH, lineH * 0.8f);
+        // Each line's letters in the middle of its height, as the font's own proportions have them.
+        DWRITE_LINE_METRICS first{};
+        UINT32 count = 0;
+        l->GetLineMetrics(&first, 1, &count);
+        float baseline = first.height > 0 ? (t.line - first.height) / 2 + first.baseline : t.line * 0.8f;
+        l->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, t.line, baseline);
         DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
         ComPtr<IDWriteInlineObject> dots;
         if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(l.Get(), &dots))) l->SetTrimming(&trim, dots.Get());
         Color(argb);
-        dc_->PushAxisAlignedClip({x, y, x + w, y + lines * lineH}, D2D1_ANTIALIAS_MODE_ALIASED);
+        dc_->PushAxisAlignedClip({x, y, x + w, y + lines * t.line}, D2D1_ANTIALIAS_MODE_ALIASED);
         dc_->DrawTextLayout({x, y}, l.Get(), brush_.Get());
         dc_->PopAxisAlignedClip();
     }
@@ -920,79 +1177,91 @@ private:
         dc_->DrawText(s, 1, k->f.Get(), {x, y, x + w, y + h}, brush_.Get());
     }
 
-    // The mark: a small round tile with a spark in the accent; a check when done, a square when stopped; a dot
-    // when the session waits for the person.
-    // The mark as a close button: its disc a shade stronger, an X in it.
-    void CloseMark(D2D1_POINT_2F at) {
+    static D2D1_RECT_F About(D2D1_POINT_2F at, float half) {
+        return {at.x - half, at.y - half, at.x + half, at.y + half};
+    }
+
+    // ---- the mark ----
+    // The logo, on a plane of its own; a check when done, a square when stopped; a dot when the session waits for the
+    // person.
+
+    // The mark as a close button: a control in its plane's shape, an X in it.
+    void CloseMark(D2D1_POINT_2F at, const Head& head) {
         const Palette& p = *p_;
-        Color(p.btnHover);
-        dc_->FillEllipse({at, kMark / 2, kMark / 2}, brush_.Get());
-        ID2D1StrokeStyle* round = Round();
-        Color(p.text);
-        float r = 3.6f;
+        Plane(About(at, head.mark / 2), head.corner, p.look.control, &p.look.controlOver);
+        ID2D1StrokeStyle* round = RoundEnds();
+        Color(p.look.text);
+        float r = 3.9f;
         dc_->DrawLine({at.x - r, at.y - r}, {at.x + r, at.y + r}, brush_.Get(), 1.6f, round);
         dc_->DrawLine({at.x - r, at.y + r}, {at.x + r, at.y - r}, brush_.Get(), 1.6f, round);
     }
 
-    void Mark(D2D1_POINT_2F at, Phase phase, const Card& c, bool ring, const Motion& m) {
+    void Mark(D2D1_POINT_2F at,
+              const Head& head,
+              std::string_view company,
+              Phase phase,
+              bool dot,
+              bool ring,
+              const Motion& m) {
         const Palette& p = *p_;
+        auto piece = [&] { Fill(About(at, head.mark / 2), head.corner, p.look.tile); };
         if (phase == Phase::Done) {
             // The check grows in (a little past its size and back) over the working mark fading.
             float k = std::clamp(m.check, 0.0f, 1.0f);
-            if (k < 1) Faded(1 - std::min(1.0f, 2 * k), 0, 0, [&] {
-                Color(p.mark);
-                dc_->FillEllipse({at, kMark / 2, kMark / 2}, brush_.Get());
-                Spark(at);
-            });
+            if (k < 1)
+                Faded(1 - std::min(1.0f, 2 * k), 0, 0, [&] {
+                    piece();
+                    Logo(at, head.logo, company);
+                });
             D2D1_MATRIX_3X2_F was;
             dc_->GetTransform(&was);
             float s = 0.6f + 0.4f * Pop(k);
             dc_->SetTransform(D2D1::Matrix3x2F::Scale(s, s, at) * was);
-            Faded(std::min(1.0f, 2 * k), 0, 0, [&] { Check(at); });
+            Faded(std::min(1.0f, 2 * k), 0, 0, [&] { Check(at, head.done); });
             dc_->SetTransform(was);
             return;
         }
-        Color(p.mark);
-        dc_->FillEllipse({at, kMark / 2, kMark / 2}, brush_.Get());
+        piece();
         if (phase == Phase::Stopped) {
-            Fill({at.x - 3.5f, at.y - 3.5f, at.x + 3.5f, at.y + 3.5f}, 1.5f, p.faint);
+            Fill(About(at, 4), 1.5f, p.look.quiet);
             return;
         }
-        Spark(at);
+        Logo(at, head.logo, company);
         if (ring && phase == Phase::Work) {
             // A still ring, as the window's turning one looks at one moment (a quarter and a bit of the circle).
             ComPtr<ID2D1PathGeometry> arc;
             ComPtr<ID2D1GeometrySink> sink;
+            const float r = head.ring;
             if (SUCCEEDED(d2d_->CreatePathGeometry(&arc)) && SUCCEEDED(arc->Open(&sink))) {
                 double a0 = -2.4, a1 = -0.6;
-                sink->BeginFigure({at.x + float(std::cos(a0)) * kRingR, at.y + float(std::sin(a0)) * kRingR},
+                sink->BeginFigure({at.x + float(std::cos(a0)) * r, at.y + float(std::sin(a0)) * r},
                                   D2D1_FIGURE_BEGIN_HOLLOW);
-                sink->AddArc({{at.x + float(std::cos(a1)) * kRingR, at.y + float(std::sin(a1)) * kRingR},
-                              {kRingR, kRingR},
+                sink->AddArc({{at.x + float(std::cos(a1)) * r, at.y + float(std::sin(a1)) * r},
+                              {r, r},
                               0,
                               D2D1_SWEEP_DIRECTION_CLOCKWISE,
                               D2D1_ARC_SIZE_SMALL});
                 sink->EndFigure(D2D1_FIGURE_END_OPEN);
                 sink->Close();
-                Color(p.text);
-                dc_->DrawGeometry(arc.Get(), brush_.Get(), kRingW, Round());
+                Color(p.mark);
+                dc_->DrawGeometry(arc.Get(), brush_.Get(), kRingW, RoundEnds());
             }
         }
-        if (phase == Phase::Approve || phase == Phase::Ask || c.asking || !c.subAsk.empty()) {
-            // The dot pops in: a little past its size and back.
-            float k = std::clamp(m.dot, 0.0f, 1.0f), s = std::max(0.0f, Pop(k));
-            D2D1_POINT_2F d{at.x + 7.5f, at.y - 7.5f};
+        if (dot) {
+            // The dot pops in: a little past its size and back. Round it a rim in the card's own ground.
+            float k = std::clamp(m.dot, 0.0f, 1.0f), s = std::max(0.0f, Pop(k)), out = head.mark / 2 * 0.74f;
+            D2D1_POINT_2F d{at.x + out, at.y - out};
             Faded(std::min(1.0f, 3 * k), 0, 0, [&] {
-                Color(p.dew ? dew::For(p.light).ground : p.light ? 0xFFFAFAFA : 0xFF27272A);
-                dc_->FillEllipse({d, 4.6f * s, 4.6f * s}, brush_.Get());
-                Color(p.accent);
-                dc_->FillEllipse({d, 3.2f * s, 3.2f * s}, brush_.Get());
+                Color(p.look.solid.top);
+                dc_->FillEllipse({d, 5 * s, 5 * s}, brush_.Get());
+                Color(p.mark);
+                dc_->FillEllipse({d, 3.5f * s, 3.5f * s}, brush_.Get());
             });
         }
     }
 
     // Round caps and joins (kept: round_).
-    ID2D1StrokeStyle* Round() {
+    ID2D1StrokeStyle* RoundEnds() {
         if (!round_)
             d2d_->CreateStrokeStyle({D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
                                      10, D2D1_DASH_STYLE_SOLID, 0},
@@ -1000,70 +1269,125 @@ private:
         return round_.Get();
     }
 
-    // Claude's mark, in the accent as the spark was (Bloom's, its dark or light tone).
-    void Spark(D2D1_POINT_2F at) {
-        if (!claude_) claude_ = si::draw_impl::ParsePath(d2d_, kClaudeMark);
-        if (!claude_) return;
-        constexpr float k = kClaudeSize / 24;
+    void Logo(D2D1_POINT_2F at, float size, std::string_view company) {
+        const bool openAi = company == "codex";
+        Color(company == "claude" ? p_->logo : openAi ? p_->codexLogo : p_->inkLogo);
+        if (company == "omp") {
+            // Bloom's terminal prompt, in the same box as the other marks.
+            if (auto word = Layout(L">_", size * 2, size * 2, size * .82f, DWRITE_FONT_WEIGHT_BOLD, false)) {
+                word->SetFontFamilyName(L"Cascadia Mono", {0, 2});
+                word->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                word->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                dc_->DrawTextLayout({at.x - size, at.y - size}, word.Get(), brush_.Get());
+            }
+            return;
+        }
+        auto& geometry = openAi ? openAi_ : claude_;
+        if (!geometry) geometry = si::draw_impl::ParsePath(d2d_, openAi ? kOpenAiLogo : kClaudeLogo);
+        if (!geometry) return;
+        const float side = openAi ? 180 : 24;
+        const float k = size / (openAi ? 150 : 24);
         D2D1_MATRIX_3X2_F was;
         dc_->GetTransform(&was);
-        dc_->SetTransform(D2D1::Matrix3x2F::Scale(k, k) * D2D1::Matrix3x2F::Translation(at.x - 12 * k, at.y - 12 * k) * was);
-        Color(p_->accent);
-        dc_->FillGeometry(claude_.Get(), brush_.Get());
+        dc_->SetTransform(D2D1::Matrix3x2F::Scale(k, k) *
+                          D2D1::Matrix3x2F::Translation(at.x - side * k / 2, at.y - side * k / 2) * was);
+        dc_->FillGeometry(geometry.Get(), brush_.Get());
         dc_->SetTransform(was);
     }
 
-    // The done mark: a ring and a tick in the ok colour.
-    void Check(D2D1_POINT_2F at) {
-        Color(p_->ok);
-        dc_->DrawEllipse({at, kMark / 2 - 1.5f, kMark / 2 - 1.5f}, brush_.Get(), 1.5f);
+    // The done mark: a ring where the turning one was, and a tick, in the ok colour.
+    void Check(D2D1_POINT_2F at, float r) {
+        Color(p_->done);
+        dc_->DrawEllipse({at, r, r}, brush_.Get(), 1.5f);
         ComPtr<ID2D1PathGeometry> tick;
         ComPtr<ID2D1GeometrySink> sink;
         if (SUCCEEDED(d2d_->CreatePathGeometry(&tick)) && SUCCEEDED(tick->Open(&sink))) {
-            sink->BeginFigure({at.x - 4.2f, at.y + 0.2f}, D2D1_FIGURE_BEGIN_HOLLOW);
-            sink->AddLine({at.x - 1.2f, at.y + 3.1f});
-            sink->AddLine({at.x + 4.4f, at.y - 3.0f});
+            const float k = r / 9.5f;
+            sink->BeginFigure({at.x - 4.2f * k, at.y + 0.2f * k}, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine({at.x - 1.2f * k, at.y + 3.1f * k});
+            sink->AddLine({at.x + 4.4f * k, at.y - 3.0f * k});
             sink->EndFigure(D2D1_FIGURE_END_OPEN);
             sink->Close();
-            dc_->DrawGeometry(tick.Get(), brush_.Get(), 1.6f, Round());
+            dc_->DrawGeometry(tick.Get(), brush_.Get(), 1.6f, RoundEnds());
         }
     }
 
-    // The bar of steps: a segment each (the oldest folded into the first when there are more than kSegments); the
-    // finished ones in the accent, the running one filling. No segments for steps not yet taken: their number is
-    // not known. A step coming in grows its segment from nothing as the one before fills up.
-    void Bar(const Card& c, float x, float y, float w, Ms now, const Motion& m) {
-        const Palette& p = *p_;
+    // ---- the steps ----
+
+    // The pieces the gauge of the steps is made of: one each (the oldest folded into the first when there are more than
+    // kSegments), how wide each is beside the others and how far it is filled. None for steps not yet taken: their
+    // number is not known. A step coming in grows its piece from nothing as the one before fills up.
+    struct Pieces {
+        int n = 0;
+        float width[kSegments], filled[kSegments], all = 0, gaps = 0;
+    };
+    static Pieces PiecesOf(const Card& c, Ms now, const Motion& m) {
+        Pieces s;
         int n = int(c.steps.size());
-        int segs = std::clamp(n, 1, kSegments);
+        s.n = std::clamp(n, 1, kSegments);
         const Card* was = RowsWas(c, m);
         float k = Ease(m.rows);
-        int had = was ? std::clamp(int(was->steps.size()), 1, kSegments) : segs;
+        int had = was ? std::clamp(int(was->steps.size()), 1, kSegments) : s.n;
         const Step* wasCur = was && int(was->steps.size()) <= kSegments && !Over(*was) ? Current(*was) : nullptr;
-        float weight[kSegments], total = 0, gaps = 0, gap = 4;
-        for (int i = 0; i < segs; i++) {
-            weight[i] = i >= had ? k : 1;
-            total += weight[i];
-            if (i > 0) gaps += gap * weight[i];
-        }
-        float unit = (w - gaps) / std::max(total, 0.001f);
-        bool over = Over(c);
         const Step* cur = Current(c);
-        float at = x;
-        for (int i = 0; i < segs; i++) {
-            if (i > 0) at += gap * weight[i];
-            float sw = unit * weight[i];
-            D2D1_RECT_F r{at, y, at + sw, y + 3};
-            at += sw;
-            if (sw < 0.5f) continue;
-            Fill(r, 1.5f, p.track);
+        bool over = Over(c);
+        for (int i = 0; i < s.n; i++) {
+            s.width[i] = i >= had ? k : 1;
+            s.all += s.width[i];
+            if (i > 0) s.gaps += s.width[i];
             float part = 1;
             if (n == 0) part = over ? 1.0f : 0.0f;
-            else if (i == segs - 1 && cur && !over) part = Filling(now - cur->startedAt);
+            else if (i == s.n - 1 && cur && !over)
+                part = Filling(now - cur->startedAt);
             else if (wasCur && i == had - 1) part = Filling(now - wasCur->startedAt) * (1 - k) + k;
-            if (part <= 0) continue;
-            uint32_t color = c.phase == Phase::Stopped ? p.faint : p.accent;
-            Fill({r.left, r.top, r.left + std::min(sw, std::max(3.0f, sw * part)), r.bottom}, 1.5f, color);
+            s.filled[i] = part;
+        }
+        return s;
+    }
+
+    // A ruler that stays still as the pieces grow over it. Each piece starts with a taller tick. Snap the left
+    // edge and the width separately so neighbours have equal weight even at fractional scales. One path per ink.
+    static constexpr float kRuler = 14, kShortTick = 10, kTick = 2, kTickStep = 6;
+    void Gauge(const Pieces& steps, float x, float y, float w) {
+        D2D1_MATRIX_3X2_F t;
+        dc_->GetTransform(&t);
+        if (w < kTick || t._11 <= 0 || t._22 <= 0) return;
+        const float width = std::max(1.0f, std::round(kTick * t._11)) / t._11;
+        const float unit = w / std::max(steps.all, 0.001f);
+        const int last = int(std::lround((w - kTick) / kTickStep));
+        for (bool lit : {false, true}) {
+            ComPtr<ID2D1PathGeometry> path;
+            ComPtr<ID2D1GeometrySink> sink;
+            float start = x;
+            int tick = 0;
+            for (int i = 0; i < steps.n; i++) {
+                const float end = start + unit * steps.width[i], part = steps.filled[i];
+                for (bool first = true; tick <= last; tick++, first = false) {
+                    const float at = x + tick * kTickStep, middle = at + kTick / 2;
+                    if (middle >= end) break;
+                    const bool on = part > 0 && (first || middle - start <= part * (end - start));
+                    if (on != lit) continue;
+                    if (!sink) {
+                        HRESULT hr = d2d_->CreatePathGeometry(&path);
+                        if (SUCCEEDED(hr)) hr = path->Open(&sink);
+                        if (FAILED(hr)) throw DrawFailed(hr);
+                    }
+                    const float h = first ? kRuler : kShortTick;
+                    const float left = (std::round(at * t._11 + t._31) - t._31) / t._11;
+                    const float top = (std::round((y + (kRuler - h) / 2) * t._22 + t._32) - t._32) / t._22;
+                    const float bottom = top + std::round(h * t._22) / t._22;
+                    sink->BeginFigure({left, top}, D2D1_FIGURE_BEGIN_FILLED);
+                    const D2D1_POINT_2F corners[]{{left + width, top}, {left + width, bottom}, {left, bottom}};
+                    sink->AddLines(corners, 3);
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                }
+                start = end;
+            }
+            if (!sink) continue;
+            HRESULT hr = sink->Close();
+            if (FAILED(hr)) throw DrawFailed(hr);
+            Color(lit ? p_->mark : p_->look.track);
+            dc_->FillGeometry(path.Get(), brush_.Get());
         }
     }
 
@@ -1088,12 +1412,15 @@ private:
     // shrinks away above them, and a row that finished turns from its running words to its done ones.
     float Rows(const Card& c, float y, float w, Ms now, const Motion& m) {
         const Palette& p = *p_;
+        const float rowH = p.size.rowH;
         int n = int(c.steps.size());
         if (n == 0) {
             if (dc_)
-                Text(!Over(c) ? Tr(ko_, L"첫 단계를 준비하는 중", L"Preparing first step") : Tr(ko_, L"도구를 쓰지 않은 답", L"Replied without using tools"),
-                     kPad + 24, y, w - 2 * kPad - 24, kRowH, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, p.faint);
-            return y + kRowH;
+                Text(!Over(c) ? Tr(ko_, L"첫 단계를 준비하는 중", L"Preparing first step")
+                              : Tr(ko_, L"도구를 쓰지 않은 답", L"Replied without using tools"),
+                     p.size.rowX, y + (rowH - kRowLine) / 2, w - p.size.side - p.size.rowX, kRowLine, kRowSize,
+                     DWRITE_FONT_WEIGHT_NORMAL, p.look.faint);
+            return y + rowH;
         }
         const Card* was = RowsWas(c, m);
         float k = Ease(m.rows);
@@ -1103,13 +1430,13 @@ private:
             const Step& s = c.steps[i];
             bool running = Running(c, s);
             bool leaving = i < from, coming = i >= had;
-            float h = leaving ? kRowH * (1 - k) : coming ? kRowH * k : kRowH;
+            float h = leaving ? rowH * (1 - k) : coming ? rowH * k : rowH;
             if (dc_ && h > 0.05f) {
-                if (h < kRowH) dc_->PushAxisAlignedClip({0, y, w, y + h}, D2D1_ANTIALIAS_MODE_ALIASED);
+                if (h < rowH) dc_->PushAxisAlignedClip({0, y, w, y + h}, D2D1_ANTIALIAS_MODE_ALIASED);
                 const Step* before = was && i < had ? &was->steps[i] : nullptr;
                 bool ran = before && Running(*was, *before);
                 if (leaving) {
-                    Faded(1 - k, h - kRowH, 0, [&] { Row(s, running, y, w, now); });
+                    Faded(1 - k, h - rowH, 0, [&] { Row(s, running, y, w, now); });
                 } else if (coming) {
                     Faded(k, kRowRise * (1 - k), 0, [&] { Row(s, running, y, w, now); });
                 } else if (ran && !running) {
@@ -1118,7 +1445,7 @@ private:
                 } else {
                     Row(s, running, y, w, now);
                 }
-                if (h < kRowH) dc_->PopAxisAlignedClip();
+                if (h < rowH) dc_->PopAxisAlignedClip();
             }
             y += h;
         }
@@ -1127,185 +1454,315 @@ private:
 
     // One step's row at `y`: its icon, its words (running or done), its time. A sub's step is set in, its words led by
     // the sub's tag ("[S1]", faint).
-    static constexpr float kSubIndent = 11;
+    static constexpr float kSubIndent = 11, kRowSize = 12.5f, kRowLine = 18;
     void Row(const Step& s, bool running, float y, float w, Ms now) {
-        const Palette& p = *p_;
+        const bloom::Look& k = p_->look;
+        const Measures& z = p_->size;
         std::wstring time = Duration(ko_, (s.endedAt ? *s.endedAt : now) - s.startedAt, running);
         if (!s.endedAt && !running) time.clear();
-        float tw = TextW(time, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
+        float tw = TextW(time, z.small, DWRITE_FONT_WEIGHT_NORMAL, true);
         float in = s.sub ? kSubIndent : 0;
-        uint32_t ic = s.failed ? p.danger : running ? p.faint : p.dim;
-        Glyph(IconGlyph(s.icon), kPad - 1 + in, y + 4, 16, 16, ic, 13);
-        float tx = kPad + 24 + in, tr = w - kPad - tw - 10;
+        const float top = y + (z.rowH - kRowLine) / 2;
+        uint32_t ic = s.failed ? k.danger.mark : running ? k.text : k.faint;
+        Glyph(IconGlyph(s.icon), z.rowIcon - kIcon / 2 + in, y + (z.rowH - kIcon) / 2, kIcon, kIcon, ic, 14);
+        float tx = z.rowX + in, tr = w - z.side - tw - 10;
         if (s.sub && s.subNo > 0) {
             std::wstring tag = L"[S" + Num(s.subNo) + L"]";
-            float gw = TextW(tag, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
-            Text(tag, tx, y, gw + 1, kRowH, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, p.faint, true);
+            float gw = TextW(tag, kRowSize, DWRITE_FONT_WEIGHT_NORMAL, true);
+            Text(tag, tx, top, gw + 1, kRowLine, kRowSize, DWRITE_FONT_WEIGHT_NORMAL, k.faint, true);
             tx += gw + 5;
         }
-        Text(running ? s.running : s.done, tx, y, tr - tx, kRowH, 12.5f, DWRITE_FONT_WEIGHT_NORMAL,
-             running ? p.faint : s.failed ? p.danger : p.row);
-        Text(time, w - kPad - tw, y, tw + 1, kRowH, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, p.faint, true);
+        Text(running ? s.running : s.done, tx, top, tr - tx, kRowLine, kRowSize, DWRITE_FONT_WEIGHT_NORMAL,
+             running    ? k.text
+             : s.failed ? k.danger.word
+                        : k.faint);
+        Text(time, w - z.side - tw, top, tw + 1, kRowLine, z.small, DWRITE_FONT_WEIGHT_NORMAL, k.faint, true);
     }
 
-    // The buttons at `y`: the turn's own on the left (Stop while it works, Allow and Deny or Send while it asks, and
-    // 보내기 on a session Bloom can send words to), Open on the right. Typing, the row is the box to type in alone.
-    void Buttons(Laid& L, float y, Phase phase, const Card& c, const Ask* ask) {
+    // ---- the buttons ----
+
+    static constexpr wchar_t kReplyGlyph = L'\xE8BD', kSendGlyph = L'\xE724', kStopGlyph = L'\xEE95';  // Message, Send
+    static constexpr wchar_t kWindowGlyph = L'\xE8A7', kTerminalGlyph = L'\xE756';  // OpenInNewWindow, CommandPrompt
+    static constexpr float kButtonGlyph = 14, kGlyphGap = 8;
+    std::wstring ReplyWord() const { return Tr(ko_, L"보내기", L"Send"); }
+
+    // Stop and Reply on the left, Open on the right. A request ends with its primary action instead. Typing, the
+    // row is the box to type in alone. Returns the row's bottom.
+    float Buttons(Laid& L, float y, Phase phase, const Card& c, const Ask* ask) {
         const Palette& p = *p_;
+        const Measures& z = p.size;
         bool ko = ko_;
-        float bx = kPad - 2;
+        float x = z.buttonX;
         bool request = phase == Phase::Approve && ask && !ask->inRow;
         if (!request && c.composing) {
             Field(L, y, phase, c, ask);
-            return;
+            return y + z.buttonH;
         }
-        if (request && ask->questions.empty()) {
-            bx = Button(L, bx, y, Tr(ko, L"허용", L"Allow"), L'\xE73E', Act::Allow, true, true);
-            bx = Button(L, bx + 6, y, Tr(ko, L"거절", L"Deny"), L'\xE711', Act::Deny, false, true);
-        } else if (request) {
-            Button(L, bx, y, Tr(ko, L"보내기", L"Send"), L'\xE724', Act::Send, true, ask->Answered());
-        } else if (!c.note.empty()) {
-            // What came of a send, where its button was.
-            Text(c.note, kPad, y + 5, L.w - 2 * kPad - 80, 18, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, c.noteBad ? p.danger : p.dim);
-        } else {
-            if (phase == Phase::Work && c.stoppable) {
-                // Where the design has Pause: Claude Code has no pause, Stop is its Esc.
-                bx = Button(L, bx, y, Tr(ko, L"정지", L"Stop"), L'\xEE95', Act::Stop, false, !c.stopping) + 6;
-            }
-            if (c.canSay) Button(L, bx, y, ReplyWord(), kReplyGlyph, Act::Reply, false, true);
+        const bool note = !request && !c.note.empty();
+        if (request) {
+            const bool permission = ask->questions.empty();
+            const auto primary = permission ? Tr(ko, L"허용", L"Allow") : Tr(ko, L"보내기", L"Send");
+            const auto deny = Tr(ko, L"거절", L"Deny");
+            const float end = L.w - z.buttonX;
+            const float mainX = end - TextW(primary, z.button, DWRITE_FONT_WEIGHT_SEMI_BOLD) - 2 * z.buttonPad;
+            x = permission ? mainX - z.between - TextW(deny, z.button, DWRITE_FONT_WEIGHT_NORMAL) - 2 * z.buttonPad
+                           : mainX;
+            // Keep the decision together on a second line if it will not fit beside the terminal link.
+            if (OpenButton(L, z.buttonX, y, true) + z.between > x) y += z.buttonH + z.between;
+            if (permission) Button(L, x, y, deny, 0, Act::Deny, false, true);
+            Button(L, x, y, primary, 0, permission ? Act::Allow : Act::Send, true, permission || ask->Answered());
+            return y + z.buttonH;
         }
-        std::wstring open = request ? Tr(ko, L"터미널에서", L"In terminal") : Tr(ko, L"열기", L"Open");
-        float openW = TextW(open, 12.5f, DWRITE_FONT_WEIGHT_NORMAL) + 6 + 12 + 20;
-        D2D1_RECT_F o{L.w - kPad + 6 - openW, y, L.w - kPad + 6, y + kBtnH};
-        L.hits.push_back({o, Act::Open});
-        if (dc_) Shrunk(o, [&] {
-            if (ptr_.hover == Act::Open) Fill(o, kBtnH / 2, p.hover);
-            Text(open, o.left + 10, y + 5, openW, 18, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, p.text);
-            Arrow(o.right - 10 - 12 + 2, y + kBtnH / 2, p.text);
-        });
+        if (!note) {
+            // Claude Code has no pause action. Stop sends Esc.
+            if (phase == Phase::Work && c.stoppable)
+                Button(L, x, y, Tr(ko, L"정지", L"Stop"), kStopGlyph, Act::Stop, false, !c.stopping);
+            if (c.canSay) Button(L, x, y, ReplyWord(), kReplyGlyph, Act::Reply, false, true);
+        }
+        float open = c.openable ? OpenButton(L, x, y, false) : L.w - z.side;
+        // What came of a send, where its button was.
+        if (note)
+            Text(c.note, z.side, y, open - 8 - z.side, z.buttonH, 13, DWRITE_FONT_WEIGHT_NORMAL,
+                 c.noteBad ? p.bad : p.look.dim);
+        return y + z.buttonH;
     }
 
-    static constexpr wchar_t kReplyGlyph = L'\xE8BD', kSendGlyph = L'\xE724';  // 보내기 (Message), send (Send)
-    std::wstring ReplyWord() const { return Tr(ko_, L"보내기", L"Send"); }
+    // Open at the end of the row (under the other buttons when too narrow), or In terminal at the start.
+    // Returns the edge facing the other buttons.
+    float OpenButton(Laid& L, float x, float& y, bool request) {
+        const Palette& p = *p_;
+        const Measures& z = p.size;
+        std::wstring word = request ? Tr(ko_, L"터미널에서", L"In terminal") : Tr(ko_, L"열기", L"Open");
+        const float ww = TextW(word, z.button, DWRITE_FONT_WEIGHT_NORMAL);
+        const float width = 2 * z.buttonPad + ww + kButtonGlyph + kGlyphGap;
+        const float left = request ? z.buttonX : L.w - z.buttonX - width;
+        if (x > z.buttonX && left < x) y += z.buttonH + z.between;
+        D2D1_RECT_F o{left, y, left + width, y + z.buttonH};
+        const float radius = bloom::Corner(p.look, z.buttonH);
+        L.hits.push_back({o, Act::Open, -1, -1, radius});
+        if (dc_)
+            Shrunk(o, [&] {
+                bool hot = ptr_.hover == Act::Open;
+                uint32_t ink = hot ? p.look.text : p.look.dim;
+                if (hot) Fill(o, radius, p.look.plane2);
+                Text(word, o.left + z.buttonPad, y, ww + 1, z.buttonH, z.button, DWRITE_FONT_WEIGHT_NORMAL, ink);
+                Glyph(kWindowGlyph, o.right - z.buttonPad - kButtonGlyph, y, kButtonGlyph, z.buttonH, ink,
+                      kButtonGlyph);
+            });
+        return request ? o.right : o.left;
+    }
 
-    // The row to type in's box at `y`, and its round send button at the end of a box `r`.
-    static D2D1_RECT_F FieldBox(float w, float y) { return {kPad - 2, y, w - kPad + 2, y + kBtnH}; }
-    static D2D1_RECT_F SendBox(D2D1_RECT_F r) {
-        float go = kBtnH - 6;
-        return {r.right - 3 - go, r.top + 3, r.right - 3, r.top + 3 + go};
+    // A button at `x` on the line at `y`, its glyph before its words (0: none), or on the next line when that one has
+    // no room left for it. `x` goes on to where the one after it starts.
+    void
+    Button(Laid& L, float& x, float& y, const std::wstring& label, wchar_t glyph, Act act, bool main, bool enabled) {
+        const Palette& p = *p_;
+        const Measures& z = p.size;
+        const DWRITE_FONT_WEIGHT weight = main ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+        const float ww = TextW(label, z.button, weight), pad = z.buttonPad;
+        const float in = glyph ? kButtonGlyph + kGlyphGap : 0, w = 2 * pad + in + ww;
+        if (x > z.buttonX && x + w > L.w - z.buttonX) {
+            x = z.buttonX;
+            y += z.buttonH + z.between;
+        }
+        D2D1_RECT_F r{x, y, x + w, y + z.buttonH};
+        x = r.right + z.between;
+        if (act == skip_) return;
+        const float radius = bloom::Corner(p.look, z.buttonH);
+        if (enabled) L.hits.push_back({r, act, -1, -1, radius});
+        if (dc_)
+            Shrunk(r, [&] {
+                bool hot = enabled && ptr_.hover == act;
+                if (main && !enabled)
+                    Fill(r, radius, p.look.plane1);
+                else if (main)
+                    Plane(r, radius, p.tones.main, hot ? &p.tones.mainOver : nullptr);
+                else
+                    Plane(r, radius, p.look.piece, hot ? &p.look.pieceOver : nullptr);
+                uint32_t ink = !enabled ? p.look.quiet : main ? p.tones.mainInk : p.look.text;
+                if (glyph)
+                    Glyph(glyph, r.left + pad, r.top + (z.buttonH - kButtonGlyph) / 2, kButtonGlyph, kButtonGlyph, ink,
+                          kButtonGlyph);
+                Text(label, r.left + pad + in, r.top, ww + 1, z.buttonH, z.button, weight, ink);
+            });
+    }
+
+    // The row to type in's box at `y`, and its send button at the end of a box `r`.
+    D2D1_RECT_F FieldBox(float w, float y) const { return {p_->size.edge, y, w - p_->size.edge, y + p_->size.buttonH}; }
+    D2D1_RECT_F SendBox(D2D1_RECT_F r) const {
+        const float side = p_->look.size.iconButton, pad = (r.bottom - r.top - side) / 2;
+        return {r.right - pad - side, r.top + pad, r.right - pad, r.bottom - pad};
     }
     // Whether the send button is lit: words typed, or a choice picked for every question of the T3 question over it.
     static bool Lit(const Card& c, const Ask* ask) { return c.typed || (ask && ask->inRow && ask->Answered()); }
-    uint32_t FieldEdge(const Card& c) const { return c.focused ? p_->faint : p_->btnEdge; }
 
-    // The round send button in `send`.
+    // The box to type in: one colour through and through, as the edit box over it is.
+    void FieldPlane(D2D1_RECT_F r) {
+        bloom::Surface s = p_->look.field;
+        s.fill = bloom::Flat(p_->field);
+        Plane(r, bloom::Corner(p_->look, r.bottom - r.top), s);
+    }
+    // ... with the keys in it: a line round it.
+    void FieldFocus(D2D1_RECT_F r) { Edge(r, bloom::Corner(p_->look, r.bottom - r.top), {{0, p_->look.faint}}); }
+
+    // The send button in `send`.
     void SendButton(D2D1_RECT_F send, bool lit) {
         const Palette& p = *p_;
-        float go = send.right - send.left;
-        Fill(send, go / 2, lit ? p.fill : p.track);
-        if (lit) FilledEdge(send, go / 2);
-        if (lit && ptr_.hover == Act::Say) Fill(send, go / 2, p.light ? 0x1AFFFFFF : 0x1A000000);
-        Glyph(kSendGlyph, send.left + (go - 12) / 2, send.top + (go - 12) / 2, 12, 12, lit ? p.fillInk : p.faint, 10);
+        const float go = send.right - send.left, radius = bloom::Corner(p.look, go);
+        if (lit)
+            Plane(send, radius, p.tones.main, ptr_.hover == Act::Say ? &p.tones.mainOver : nullptr);
+        else
+            Fill(send, radius, p.look.track);
+        Glyph(kSendGlyph, send.left, send.top, go, go, lit ? p.tones.mainInk : p.look.faint, kButtonGlyph);
     }
 
     // The row to type in: a box the width of the row, the window's edit box over its words (the words drawn here
-    // while that box is elsewhere), a round send button at its end, lit once there are words, or a choice picked for
+    // while that box is elsewhere), a send button at its end, lit once there are words, or a choice picked for
     // every question of the T3 question above it (`ask`: words typed answer it as Other).
     void Field(Laid& L, float y, Phase phase, const Card& c, const Ask* ask) {
         const Palette& p = *p_;
+        const Measures& z = p.size;
         bool ko = ko_;
         bool choices = ask && ask->inRow;
         bool lit = Lit(c, ask);
         D2D1_RECT_F r = FieldBox(L.w, y);
         D2D1_RECT_F send = SendBox(r);
-        L.field = {r.left + 12, y + 3, send.left - 6, y + kBtnH - 3};
+        L.field = {r.left + 14, y + 3, send.left - 6, r.bottom - 3};
         L.hits.push_back({{r.left, r.top, send.left - 1, r.bottom}, Act::Field});
-        if (lit) L.hits.push_back({send, Act::Say});
+        if (lit) L.hits.push_back({send, Act::Say, -1, -1, bloom::Corner(p.look, send.bottom - send.top)});
         if (!dc_) return;
-        Fill(r, kBtnH / 2, p.field);
-        ControlEdge(r, kBtnH / 2, FieldEdge(c));
+        FieldPlane(r);
+        if (c.focused) FieldFocus(r);
         SendButton(send, lit);
         if (c.focused) return;  // the edit box shows the words
         std::wstring words = c.draft;
         std::replace(words.begin(), words.end(), L'\n', L' ');
         if (words.empty())
-            words = choices                ? Tr(ko, L"기타 · 직접 답하기…", L"Other · Type an answer…")
+            words = choices                ? Tr(ko, L"기타, 직접 답하기…", L"Other, type an answer…")
                     : !c.subAsk.empty()    ? Tr(ko, L"하위에 직접 답하기…", L"Reply to subtask…")
                     : phase == Phase::Ask  ? Tr(ko, L"직접 답하기…", L"Type an answer…")
                     : phase == Phase::Work ? Tr(ko, L"지금 턴에 끼워 넣기…", L"Steer current turn…")
                                            : Tr(ko, L"이어서 보내기…", L"Send follow-up…");
-        Text(words, L.field.left, y + 5, L.field.right - L.field.left, 18, 12.5f, DWRITE_FONT_WEIGHT_NORMAL,
-             c.draft.empty() ? p.faint : p.text);
+        Text(words, L.field.left, y, L.field.right - L.field.left, z.buttonH, z.button, DWRITE_FONT_WEIGHT_NORMAL,
+             c.draft.empty() ? p.look.faint : p.look.text);
     }
 
-    // A permission request: what the tool would do, as Bloom passed it on, in a well, whole (wrapped; Fits sends a
-    // longer one to Bloom's card).
-    static constexpr float kRequestSize = 11.5f, kRequestLineH = 17;
-    static float RequestW(float w) { return w - 2 * kPad - 12; }
+    // ---- what is asked ----
 
+    // A request comes from Bloom as one text, each of its fields as "name: value" on a line of its own. A command may
+    // have such lines in it too, so nothing tells what else was passed with it (its description, a time limit) from
+    // the command: it is all shown alike, and only the name the text begins with is left out.
+    static constexpr std::wstring_view kCommandField = L"command: ";
+    static bool IsCommand(const Ask& a) {
+        return KindOf(std::string(a.tool.begin(), a.tool.end())) == Icon::Shell && a.body.starts_with(kCommandField);
+    }
+
+    // How a request is set: a command of a few lines in one way, a longer one or another tool's fields in the other.
+    struct RequestPlan {
+        std::wstring text;
+        RequestType kind;
+        float x, w;  // the words' left edge on the card, their width
+        bool glyph;  // the terminal's before it
+        int lines;
+    };
+    RequestPlan PlanOf(const Ask& a) {
+        const Measures& z = p_->size;
+        const bool command = IsCommand(a);
+        RequestPlan plan{command ? a.body.substr(kCommandField.size()) : a.body, z.request, 0, 0, false, 0};
+        auto set = [&](bool glyph) {
+            plan.glyph = glyph;
+            plan.x = glyph ? CommandX(z) : z.side + z.request.x;
+            plan.w = z.w - z.side - z.request.x - plan.x;
+            plan.lines = std::max(1, Lines(plan.text, plan.w, plan.kind.type));
+        };
+        if (command) set(true);
+        if (!command || plan.lines > kShortLines) {
+            plan.kind.type.line = z.longLine;
+            set(false);
+        }
+        return plan;
+    }
+
+    // Allow for a second row of monospaced text per line at full width. A screen too narrow for the card has
+    // only the compact budget. Whole also checks the actual height against the monitor before any action is offered.
+    int RequestRows() const { return p_->size.w < p_->look.size.window ? kRequestLines : 2 * kRequestLines; }
+
+    // A permission request: what the tool would do, whole (wrapped; Fits sends a longer one to Bloom's card). Returns
+    // its bottom.
     float Request(const Ask& a, float y, float w) {
         const Palette& p = *p_;
-        int n = std::clamp(Lines(a.body, RequestW(w), kRequestSize, DWRITE_FONT_WEIGHT_NORMAL, mono_), 1, kRequestLines);
-        float h = 10 + n * kRequestLineH + 8;
+        const Measures& z = p.size;
+        RequestPlan plan = PlanOf(a);
+        int lines = std::min(plan.lines, RequestRows());
+        float h = 2 * plan.kind.pad + lines * plan.kind.type.line;
         if (dc_) {
-            D2D1_RECT_F block{kPad - 2, y, w - kPad + 2, y + h};
-            Fill(block, RowRadius(p), p.well);
-            if (p.dew) Sliver(block, RowRadius(p), 1, p.ctlTop);  // raised like a control: lighter, a light along its top
-            Wrapped(a.body, kPad + 6, y + 9, RequestW(w), kRequestSize, DWRITE_FONT_WEIGHT_NORMAL, n, kRequestLineH, p.row,
-                    mono_);
+            Fill({z.side, y, w - z.side, y + h}, p.look.corner.note, p.look.well);
+            float ty = y + plan.kind.pad;
+            if (plan.glyph)
+                Glyph(kTerminalGlyph, z.side + plan.kind.x, ty, kButtonGlyph, plan.kind.type.line, p.look.faint,
+                      kButtonGlyph);
+            Wrapped(plan.text, plan.x, ty, plan.w, plan.kind.type, lines, p.look.text);
         }
-        return y + h + 4;
+        return y + h;
     }
 
     // The small line over a question: its header, and that any number may be picked.
     std::wstring QuestionTop(const Question& q) const {
         std::wstring top = q.header;
-        if (q.multi) top += (top.empty() ? L"" : L" · ") + Tr(ko_, L"여러 개 선택", L"Select multiple");
+        if (q.multi) top += (top.empty() ? L"" : L", ") + Tr(ko_, L"여러 개 선택", L"Select multiple");
         return top;
     }
+    static constexpr float kTopSize = 12.5f, kTopLine = 18;
+    static constexpr float kBox = 18, kChoiceIn = kBox + 8, kChoiceGap = 6;
 
     // Several questions are shown one at a time: on the shown one's top line, at its right, ‹ 2 / 4 ›. The arrows are
     // round buttons standing out past the text's edge by kPagerOut; the count between them.
-    static constexpr float kPageBtn = 22, kPagerOut = 5, kPagerGap = 8;
+    static constexpr float kPagerOut = 6, kPagerGap = 8;
     std::wstring PageWords(const Ask& a, int page) const {
         return Num(page + 1) + L" / " + Num(static_cast<long long>(a.questions.size()));
     }
     float PageCountW(const Ask& a, int page) {
-        return std::max(34.0f, TextW(PageWords(a, page), 11.5f, DWRITE_FONT_WEIGHT_NORMAL, true) + 10);
+        return std::max(34.0f, TextW(PageWords(a, page), kTopSize, DWRITE_FONT_WEIGHT_NORMAL, true) + 10);
     }
     // Its width from the text's right edge leftward.
-    float PagerW(const Ask& a, int page) { return 2 * kPageBtn + PageCountW(a, page) - kPagerOut; }
+    float PagerW(const Ask& a, int page) { return 2 * p_->look.size.iconButton + PageCountW(a, page) - kPagerOut; }
 
-    // The pager at the top line starting at `y` (text 16 high), its right edge at `right`.
+    // The pager at the top line starting at `y` when paging, its right edge at `right`.
     void Pager(const Ask& a, float right, float y, Laid& L) {
-        const Palette& p = *p_;
+        const bloom::Look& k = p_->look;
         int n = int(a.questions.size()), page = a.page;
-        float cw = PageCountW(a, page), top = y + 8 - kPageBtn / 2;
+        const float kPageBtn = k.size.iconButton;
+        float cw = PageCountW(a, page), top = y + (kTopLine - kPageBtn) / 2;
         D2D1_RECT_F next{right + kPagerOut - kPageBtn, top, right + kPagerOut, top + kPageBtn};
         D2D1_RECT_F prev{next.left - cw - kPageBtn, top, next.left - cw, top + kPageBtn};
         auto arrow = [&](D2D1_RECT_F r, int to, wchar_t glyph) {
             bool can = to >= 0 && to < n;
-            if (can) L.hits.push_back({r, Act::Page, to});
+            if (can) L.hits.push_back({r, Act::Page, to, -1, bloom::Corner(k, kPageBtn)});
             if (!dc_) return;
             bool hot = can && ptr_.hover == Act::Page && ptr_.q == to;
-            if (hot) Fill(r, kPageBtn / 2, p.hover);
-            uint32_t ink = !can ? (p.faint & 0x00FFFFFF) | 0x66000000 : hot ? p.text : p.dim;
-            Glyph(glyph, r.left + (kPageBtn - 12) / 2, r.top + (kPageBtn - 12) / 2, 12, 12, ink, 10);
+            if (hot) Fill(r, bloom::Corner(k, kPageBtn), k.plane2);
+            Glyph(glyph, r.left, r.top, kPageBtn, kPageBtn,
+                  !can  ? bloom::Faded(k.faint, 0.4)
+                  : hot ? k.text
+                        : k.dim,
+                  10);
         };
         arrow(prev, page - 1, L'\xE76B');  // ChevronLeft
         arrow(next, page + 1, L'\xE76C');  // ChevronRight
         if (dc_) {
             std::wstring words = PageWords(a, page);
-            float ww = TextW(words, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
-            Text(words, prev.right + (cw - ww) / 2, y, ww + 1, 16, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, p.faint, true);
+            float ww = TextW(words, kTopSize, DWRITE_FONT_WEIGHT_NORMAL, true);
+            Text(words, prev.right + (cw - ww) / 2, y, ww + 1, kTopLine, kTopSize, DWRITE_FONT_WEIGHT_NORMAL, k.faint,
+                 true);
         }
     }
 
-    // AskUserQuestion: the question shown (each, when there is one), its choices to pick (a ring for one, a box for
-    // any).
+    // A question and its choices. A choice's whole plane answers the press, not just its box.
     float Questions(const Ask& a, float y, Laid& L) {
         const Palette& p = *p_;
-        float w = L.w, tw = w - 2 * kPad;
+        const Measures& z = p.size;
+        const bloom::Look& k = p.look;
+        float w = L.w, tw = w - 2 * z.side;
         const AskLines cap = a.Lines();
         bool paged = a.questions.size() > 1;
         size_t from = paged ? size_t(std::clamp(a.page, 0, int(a.questions.size()) - 1)) : 0;
@@ -1314,90 +1771,50 @@ private:
             const Question& q = a.questions[qi];
             if (qi > from) y += 6;
             std::wstring top = QuestionTop(q);
-            if (paged) {
-                float pagerW = PagerW(a, a.page);
-                if (dc_ && !top.empty()) Text(top, kPad, y, tw - pagerW - kPagerGap, 16, 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, p.faint);
-                Pager(a, w - kPad, y, L);
-                y += 17;
-            } else if (!top.empty()) {
-                if (dc_) Text(top, kPad, y, tw, 16, 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, p.faint);
-                y += 17;
+            if (paged || !top.empty()) {
+                float room = tw - (paged ? PagerW(a, a.page) + kPagerGap : 0);
+                if (dc_ && !top.empty())
+                    Text(top, z.side, y, room, kTopLine, kTopSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, k.faint);
+                if (paged) Pager(a, w - z.side, y, L);
+                y += kTopLine + 6;
             }
-            float th = TextH(q.text, tw, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, cap.question, 18);
-            if (dc_) Wrapped(q.text, kPad, y, tw, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, cap.question, 18, p.text);
-            y += th + 4;
+            float th = TextH(q.text, tw, z.question, cap.question);
+            if (dc_) Wrapped(q.text, z.side, y, tw, z.question, cap.question, k.text);
+            y += th + 6;
             const std::vector<int>* picked = qi < a.picks.size() ? &a.picks[qi] : nullptr;
             for (size_t ci = 0; ci < q.choices.size(); ci++) {
                 const Choice& ch = q.choices[ci];
                 bool on = picked && std::find(picked->begin(), picked->end(), int(ci)) != picked->end();
                 bool about = cap.about > 0 && !ch.description.empty() && ch.description != ch.label;
-                float labelH = TextH(ch.label, tw - 20, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, cap.label, 18);
-                float aboutH = about ? TextH(ch.description, tw - 20, 11, DWRITE_FONT_WEIGHT_NORMAL, cap.about, 15) : 0;
-                float rh = about ? 4 + labelH - 1 + aboutH + 2 : 4 + labelH + 4;
-                D2D1_RECT_F r{kPad - 6, y, w - kPad + 6, y + rh};
-                L.hits.push_back({r, Act::Pick, int(qi), int(ci)});
+                float labelH = TextH(ch.label, tw - kChoiceIn, z.choice, cap.label);
+                float aboutH = about ? TextH(ch.description, tw - kChoiceIn, z.note, cap.about) : 0;
+                const float height = std::max(k.size.row, 2 * z.choicePad + labelH + aboutH);
+                D2D1_RECT_F r{z.edge + 4, y, w - z.edge - 4, y + height};
+                const float radius = RowRadius(p, height);
+                L.hits.push_back({r, Act::Pick, int(qi), int(ci), radius});
                 if (dc_) {
                     bool hot = ptr_.hover == Act::Pick && ptr_.q == int(qi) && ptr_.choice == int(ci);
-                    if (on) Fill(r, RowRadius(p), p.picked);
-                    else if (hot) Fill(r, RowRadius(p), p.hover);
-                    if (on) FilledEdge(r, RowRadius(p));
-                    D2D1_POINT_2F mc{kPad + 6, y + 13};
-                    Color(on ? p.pickedMark : p.faint);
-                    if (q.multi) {
-                        D2D1_ROUNDED_RECT box{{mc.x - 6, mc.y - 6, mc.x + 6, mc.y + 6}, 3, 3};
-                        if (on) dc_->FillRoundedRectangle(box, brush_.Get());
-                        else dc_->DrawRoundedRectangle(box, brush_.Get(), 1.3f);
-                        if (on) Glyph(L'\xE73E', mc.x - 6, mc.y - 6, 12, 12, p.pickedTick, 9);
-                    } else {
-                        dc_->DrawEllipse({mc, 6, 6}, brush_.Get(), 1.3f);
-                        if (on) dc_->FillEllipse({mc, 3.2f, 3.2f}, brush_.Get());
-                    }
-                    Wrapped(ch.label, kPad + 20, y + 4, tw - 20, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, cap.label, 18,
-                            on ? p.pickedText : p.text);
-                    // A picked choice's note a step stronger: the faint tone falls under 4.5:1 on the accent's tint.
+                    Fill(r, radius,
+                         on    ? (hot ? k.tileOnHover : k.tileOn)
+                         : hot ? bloom::Joined(k.plane1, k.tile)
+                               : k.tile);
+                    const float tx = z.side + kChoiceIn, ty = y + (height - labelH - aboutH) / 2;
+                    const D2D1_POINT_2F mc{z.side + kBox / 2, ty + z.choice.line / 2};
+                    Color(on ? k.text : k.faint);
+                    dc_->DrawRoundedRectangle({About(mc, (kBox - 1) / 2), 5.5f, 5.5f}, brush_.Get(), 1);
+                    if (on) Glyph(L'\xE73E', z.side, mc.y - kBox / 2, kBox, kBox, k.text, 12);
+                    Wrapped(ch.label, tx, ty, tw - kChoiceIn, z.choice, cap.label, k.text);
                     if (about)
-                        Wrapped(ch.description, kPad + 20, y + 4 + labelH - 1, tw - 20, 11, DWRITE_FONT_WEIGHT_NORMAL,
-                                cap.about, 15, on ? p.pickedNote : p.faint);
+                        Wrapped(ch.description, tx, ty + labelH, tw - kChoiceIn, z.note, cap.about,
+                                on    ? k.text
+                                : hot ? k.dim
+                                      : k.faint);
                 }
-                y += rh + 2;
+                y = r.bottom + kChoiceGap;
             }
         }
-        return y + 2;
+        return y - kChoiceGap;
     }
-
-    // The design's open arrow: a north-east arrow, 8 DIPs, its centre left at (x, cy).
-    void Arrow(float x, float cy, uint32_t argb) {
-        ID2D1StrokeStyle* round = Round();
-        Color(argb);
-        float a = x, b = cy + 4, e = x + 8, f = cy - 4;
-        dc_->DrawLine({a, b}, {e, f}, brush_.Get(), 1.3f, round);
-        dc_->DrawLine({e - 5.5f, f}, {e, f}, brush_.Get(), 1.3f, round);
-        dc_->DrawLine({e, f}, {e, f + 5.5f}, brush_.Get(), 1.3f, round);
-    }
-
-    // A pill button; returns its right edge.
-    float Button(Laid& L, float x, float y, const std::wstring& label, wchar_t glyph, Act act, bool primary,
-                 bool enabled) {
-        const Palette& p = *p_;
-        float w = ButtonW(label);
-        D2D1_RECT_F r{x, y, x + w, y + kBtnH};
-        if (act == skip_) return r.right;
-        if (enabled) L.hits.push_back({r, act});
-        if (dc_) Shrunk(r, [&] {
-            bool hot = enabled && ptr_.hover == act;
-            uint32_t fill = primary ? (enabled ? p.fill : p.track) : hot ? p.btnHover : p.btn;
-            uint32_t ink = primary ? (enabled ? p.fillInk : p.faint) : enabled ? p.text : p.faint;
-            Fill(r, kBtnH / 2, fill);
-            if (primary && enabled) FilledEdge(r, kBtnH / 2);
-            if (primary && hot) Fill(r, kBtnH / 2, p.light ? 0x1AFFFFFF : 0x1A000000);
-            if (!primary) ControlEdge(r, kBtnH / 2, p.btnEdge);
-            Glyph(glyph, x + 11, y + 7, 14, 14, ink, 11.5f);
-            Text(label, x + 11 + 14 + 6, y + 5, w - 31, 18, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, ink);
-        });
-        return r.right;
-    }
-
-    float ButtonW(const std::wstring& label) { return 12 + 14 + 6 + TextW(label, 12.5f, DWRITE_FONT_WEIGHT_NORMAL) + 14; }
 
     // Whatever `draw` draws, shrunk by shrink_ about the middle of `r` (a button going, SayMorph).
     template <class F>
@@ -1414,70 +1831,65 @@ private:
         dc_->SetTransform(was);
     }
 
-    // `a` to `b` by `t` (0-1), each channel.
-    static uint32_t Mix(uint32_t a, uint32_t b, float t) {
-        if (t <= 0) return a;
-        if (t >= 1) return b;
-        uint32_t out = 0;
-        for (int s = 0; s < 32; s += 8) {
-            float x = float((a >> s) & 0xFF), z = float((b >> s) & 0xFF);
-            out |= uint32_t(std::lround(x + (z - x) * t)) << s;
-        }
-        return out;
-    }
-
-    // `a` to `b` by `t` as the two show over whatever is under them: the mix of what each would leave there. (Mix of
-    // a see-through light and an opaque dark passes through a bright half-opaque colour neither of them is.) For
-    // two opaque colours it is Mix.
-    static uint32_t MixShown(uint32_t a, uint32_t b, float t) {
-        if (t <= 0) return a;
-        if (t >= 1) return b;
-        if ((a >> 24) == 0xFF && (b >> 24) == 0xFF) return Mix(a, b, t);
-        float aa = float(a >> 24), ba = float(b >> 24), alpha = aa + (ba - aa) * t;
-        if (alpha <= 0) return 0;
-        uint32_t out = uint32_t(std::lround(alpha)) << 24;
-        for (int s = 0; s < 24; s += 8) {
-            float x = float((a >> s) & 0xFF) * aa, z = float((b >> s) & 0xFF) * ba;
-            out |= uint32_t(std::clamp(std::lround((x + (z - x) * t) / alpha), 0L, 255L)) << s;
-        }
-        return out;
-    }
-
     // 보내기 pressed: the button's shape grows left and right into the row to type in, its word fading
-    // where it is, its glyph going along to the row's end, where it turns into the round send button; the other
+    // where it is, its glyph going along to the row's end, where it turns into the send button; the other
     // buttons go with a slight shrink and blur. m.sayBack: the row folded unsent, the same played back (the box
     // shrinking into the button, the others coming back). No words in the box while it moves: the window's edit box
-    // comes once the box has arrived and goes before it folds. The row keeps its height throughout; it answers clicks
-    // as the end it is nearer does. False (nothing drawn) when the card is not between those two rows.
-    bool SayMorph(Laid& L, float y, const Card& c, const Ask* ask, const Motion& m) {
+    // comes once the box has arrived and goes before it folds. The row has the height it ends at throughout; the
+    // places are those of the end it is nearer, where and as clear as they are drawn. Returns its bottom; none (nothing
+    // drawn) when the card is not between those two rows.
+    std::optional<float> SayMorph(Laid& L, float y, const Card& c, const Ask* ask, const Motion& m) {
         const Card& row = m.sayBack ? c : *m.sayWas;  // the buttons' row
         const Card& box = m.sayBack ? *m.sayWas : c;  // the row to type in
-        if (row.composing || !box.composing) return false;
+        if (row.composing || !box.composing) return std::nullopt;
         Phase rowPhase = ask ? Phase::Approve : row.phase, boxPhase = ask ? Phase::Approve : box.phase;
         // Both ends laid out (no picture), and where 보내기 is among the buttons.
         Laid rowL, boxL;
         rowL.w = boxL.w = L.w;
         ID2D1DeviceContext* dc = dc_;
         dc_ = nullptr;
-        Buttons(rowL, y, rowPhase, row, ask);
+        const float rowEnd = Buttons(rowL, y, rowPhase, row, ask);
         Field(boxL, y, boxPhase, box, ask);
         dc_ = dc;
         auto reply = std::find_if(rowL.hits.begin(), rowL.hits.end(), [](const Hit& h) { return h.act == Act::Reply; });
-        if (reply == rowL.hits.end()) return false;
+        if (reply == rowL.hits.end()) return std::nullopt;
         float k = std::clamp(m.say, 0.0f, 1.0f);
         float g = m.sayBack ? 1 - Bezier(kSayEase, k) : Bezier(kSayEase, k);  // 0 the button, 1 the box
         const Laid& nearer = g >= 0.5f ? boxL : rowL;
-        L.hits.insert(L.hits.end(), nearer.hits.begin(), nearer.hits.end());
         L.field = nearer.field;
-        if (!dc_) return true;
+        const float bottom = m.sayBack ? rowEnd : y + p_->size.buttonH;
 
         const Palette& p = *p_;
+        const Measures& z = p.size;
         auto lerp = [g](float a, float b) { return a + (b - a) * g; };
         auto part = [](float x, float from, float to) { return std::clamp((x - from) / (to - from), 0.0f, 1.0f); };
+        // The shape: the button's rect to the box's, and the send button at its end.
         D2D1_RECT_F from = reply->r, to = FieldBox(L.w, y);
+        const float top = lerp(from.top, to.top);
+        D2D1_RECT_F r{lerp(from.left, to.left), top, lerp(from.right, to.right), top + z.buttonH};
+        D2D1_RECT_F send = SendBox(r);
         // The fades (SayFades), from where they were when the change was turned back halfway.
         SayFade fades = SayFades(m.sayBack, k, m.sayTurn, m.sayTurnWas);
-        float others = fades.others;
+        const float others = fades.others, word = fades.word;
+        const float button = std::min(1.0f, 2 * (1 - g)), field = std::min(1.0f, 2 * g), lands = part(g, 0.8f, 1);
+        for (Hit hit : nearer.hits) {
+            switch (hit.act) {
+                case Act::Reply:
+                    hit.r = r, hit.seen = std::min(button, word);
+                    break;
+                case Act::Field:
+                    hit.r = {r.left, r.top, send.left - 1, r.bottom}, hit.seen = field;
+                    break;
+                case Act::Say:
+                    hit.r = send, hit.seen = lands;
+                    break;
+                default:
+                    hit.seen = others;
+            }
+            L.hits.push_back(hit);
+        }
+        if (!dc_) return bottom;
+
         if (others > 0.002f) {
             Laid gone;  // their clicks are rowL's
             gone.w = L.w;
@@ -1487,18 +1899,21 @@ private:
             skip_ = Act::None;
             shrink_ = 1;
         }
-        // The shape: the button's rect, fill and edge to the box's.
-        D2D1_RECT_F r{lerp(from.left, to.left), y, lerp(from.right, to.right), y + kBtnH};
-        Fill(r, kBtnH / 2, MixShown(ptr_.hover == Act::Reply ? p.btnHover : p.btn, p.field, g));
-        ControlEdge(r, kBtnH / 2, Mix(p.btnEdge, FieldEdge(box), g));
-        float word = fades.word;
+        // The box comes in over the button, which goes once it is under it.
+        if (g < 1)
+            Faded(button, 0, 0, [&] {
+                Plane(r, bloom::Corner(p.look, z.buttonH), p.look.piece,
+                      ptr_.hover == Act::Reply ? &p.look.pieceOver : nullptr);
+            });
+        if (g > 0) Faded(field, 0, 0, [&] { FieldPlane(r); });
+        if (g > 0 && box.focused) Faded(g, 0, 0, [&] { FieldFocus(r); });
+        const float glyphX = from.left + z.buttonPad, wordX = glyphX + kButtonGlyph + kGlyphGap;
         if (word > 0.002f)
             Faded(word, 0, 0, [&] {
-                Text(ReplyWord(), from.left + 31, y + 5, from.right - from.left - 31, 18, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, p.text);
+                Text(ReplyWord(), wordX, top, from.right - wordX, z.buttonH, z.button, DWRITE_FONT_WEIGHT_NORMAL,
+                     p.look.text);
             });
         // The send button grows in at the box's end as the glyph lands in it.
-        D2D1_RECT_F send = SendBox(r);
-        float lands = part(g, 0.8f, 1);
         if (lands > 0.002f) {
             D2D1_MATRIX_3X2_F was;
             dc_->GetTransform(&was);
@@ -1512,11 +1927,13 @@ private:
         float glyph = 1 - part(g, 0.5f, 1);
         if (glyph > 0.002f) {
             D2D1_RECT_F end = SendBox(to);
-            float cx = lerp(from.left + 11 + 7, (end.left + end.right) / 2), cy = y + kBtnH / 2;
-            float box12 = lerp(14, 12);
-            Faded(glyph, 0, 0, [&] { Glyph(kReplyGlyph, cx - box12 / 2, cy - box12 / 2, box12, box12, p.text, lerp(11.5f, 10)); });
+            D2D1_POINT_2F at{lerp(glyphX + kButtonGlyph / 2, (end.left + end.right) / 2), top + z.buttonH / 2};
+            D2D1_RECT_F g14 = About(at, kButtonGlyph / 2);
+            Faded(glyph, 0, 0, [&] {
+                Glyph(kReplyGlyph, g14.left, g14.top, kButtonGlyph, kButtonGlyph, p.look.text, kButtonGlyph);
+            });
         }
-        return true;
+        return bottom;
     }
 };
 

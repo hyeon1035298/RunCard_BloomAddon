@@ -125,14 +125,20 @@ struct SessionView {
     std::wstring nowLeft;   // lot-map nowParts().what: the line of now ("Shell: npm test", "Nothing is running.")
     std::wstring nowRight;  // nowParts().meter ("42% · opus 5.5"); the desktop Pane does not show it
     std::vector<Row> rows;  // newest first, at most kHistoryRows
+    // A reader without per-process status files owns liveness. Only a confirmed T3 thread can take actions.
+    std::string company = "claude", provider, effort, parent;
+    bool statusFiles = true;
+    bool failed = false;
+    int64_t contextTokens = 0;  // absolute usage when the model did not report a window size
 };
 
 constexpr int kHistoryRows = 19;  // prototype lib/board.mjs HISTORY_ROWS
-constexpr int kMaxSessions = 6;   // prototype lib/store.mjs MAX_SESSIONS
+constexpr int kMaxSessions =
+    32;  // as many as the Codex and omp reader takes (rc_records.h): a session's subs are among them
 
 struct Snapshot {
     Ms now = 0;                         // when the reader made it
-    std::vector<SessionView> sessions;  // active only, most recent activity first, at most kMaxSessions
+    std::vector<SessionView> sessions;  // active only, at most kMaxSessions
     // The reader's last word: it hit something it could not get past and has stopped (sessions empty).
     bool stopped = false;
 };

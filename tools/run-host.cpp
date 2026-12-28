@@ -7,7 +7,7 @@
 //
 //   run-host.exe <runtime dll> <mod dll> <data folder> [--root <projects>] [--values <json>] [--t3 <n>]
 //                [--bloom <settings.json>] [step ...]
-//   --bloom <file>: the cards read that file as Bloom's settings.json (its accent, glass and style) instead of
+//   --bloom <file>: the cards read that file as Bloom's settings.json (its accent and glass) instead of
 //   Bloom's own; the `bloom` step writes it
 //   --t3 <n>: the stand-in Bloom answers as for T3 sessions: every session takes words and a stop (`can`), and the
 //   question a session waits on comes with its choices (`question`: two questions, the first with long notes) once
@@ -16,9 +16,11 @@
 //   wait <ms>            pump messages for a while
 //   visible <session> <phase> <pid> <since-ms> <0|1>   expect a fresh visibility receipt
 //   show <0|1>           hide or show this test process's card window
-//   values <json>        write values.json (as Bloom does); "$log": true and the monitor are added
-//   bloom <json>         write the --bloom file (a whole settings.json, as {"uiStyle":"dew","accent":"rose"})
-//   under <0|1>          이슬's glass window must be there, below the cards' window and owning it (1), or not (0)
+//   values <json>        write values.json (as Bloom does); "$log": true and the monitor are added. A theme of
+//                        Bloom's: '"pill.uiStyle": "dew"' (glass; else "default")
+//   bloom <json>         write the --bloom file (a whole settings.json, as {"accent":"rose"})
+//   under <0|1>          the window with the cards' shadows and glass must be there, below theirs and owning it (1), or
+//                        not (0)
 //   point <i>            a pointer over the i-th card's header (posted mouse messages; the real pointer stays)
 //   away                 the pointer leaves the cards
 //   click <i> <dx> <dy>  a click on the i-th card, dx/dy DIPs from its top left (a negative dy: from its bottom)
@@ -48,6 +50,8 @@
 #include <vector>
 
 #include "addon_protocol.h"
+#include "../mod/rc_records.h"
+#include <winioctl.h>
 
 namespace {
 
@@ -163,7 +167,7 @@ HWND OwnWindow(PCWSTR name) {
     return f.found;
 }
 
-// The cards' window, and the one under it that holds their glass in 이슬 (none in the default style).
+// The cards' window, and the one under it that holds their shadows and their glass.
 HWND Cards() { return OwnWindow(L"RunCardWindow_run-card"); }
 HWND Under() { return OwnWindow(L"RunCardUnder_run-card"); }
 
@@ -421,7 +425,7 @@ bool Shot(const std::wstring& path, Behind behind = Behind::Grey) {
     RECT box{}, w{};
     GetWindowRect(p, &w);
     if (GetWindowRgnBox(p, &box) == ERROR || IsRectEmpty(&box)) box = {0, 0, 400, 300};
-    // In 이슬 the picture reaches as far as the cards' shadows do (the glass's window is cut to that).
+    // The picture reaches as far as the cards' shadows do (the window under them is cut to that).
     RECT shade{};
     if (Under() && GetWindowRgnBox(Under(), &shade) != ERROR && !IsRectEmpty(&shade)) UnionRect(&box, &box, &shade);
     OffsetRect(&box, w.left, w.top);
@@ -562,9 +566,123 @@ std::string Narrow(const std::wstring& w) {
     return out;
 }
 
+// The records modes return before COM, a DLL, a window or an input hook. The survey reports totals only.
+double CpuMs() {
+    FILETIME start{}, exit{}, kernel{}, user{};
+    GetThreadTimes(GetCurrentThread(), &start, &exit, &kernel, &user);
+    auto units = [](FILETIME f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    return double(units(kernel) + units(user)) / 10000;
+}
+
+int Survey() {
+    LARGE_INTEGER hz{}, begin{}, end{};
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&begin);
+    rc::records::Store store;
+    auto roots = rc::records::Homes();
+    store.Discover(roots, true);
+    store.Poll(si::store::WallMs(), false);
+    QueryPerformanceCounter(&end);
+    printf("First look: %.2f ms, %zu roots, %llu bytes\n",
+           1000.0 * double(end.QuadPart - begin.QuadPart) / double(hz.QuadPart), roots.size(), store.bytes);
+    return 0;
+}
+
+int Records(const std::wstring& root) {
+    using namespace rc::records;
+    if (!CreateDirectoryW(root.c_str(), nullptr)) return 2;
+    auto codex = root + L"\\rollouts", omp = root + L"\\messages";
+    CreateDirectoryW(codex.c_str(), nullptr);
+    CreateDirectoryW(omp.c_str(), nullptr);
+    auto first = codex + L"\\rollout-test.jsonl", second = omp + L"\\project.jsonl";
+    auto append = [](const std::wstring& path, const std::string& data) {
+        std::unique_ptr<void, decltype(&CloseHandle)> file(
+            CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr),
+            CloseHandle);
+        DWORD n = 0;
+        return file.get() != INVALID_HANDLE_VALUE &&
+               WriteFile(file.get(), data.data(), DWORD(data.size()), &n, nullptr) && n == data.size();
+    };
+    const Ms now = *si::board::ParseTime("2025-10-11T10:00:12Z");
+    auto line = [](std::string body) { return "{\"timestamp\":\"2025-10-11T10:00:02Z\"," + body + "}\n"; };
+    auto meta = line(R"("type":"session_meta","payload":{"id":"alpha","cwd":"C:/paper"})");
+    auto start = line(R"("type":"event_msg","payload":{"type":"task_started"})");
+    auto done = line(R"("type":"event_msg","payload":{"type":"task_complete"})");
+    auto head = line(R"("type":"session","id":"beta","version":3,"cwd":"C:/paper")");
+    auto user = line(R"("type":"message","message":{"role":"user","content":[]})");
+    auto stop = line(R"("type":"message","message":{"role":"assistant","stopReason":"aborted"})");
+    auto same = [](const si::Snapshot& snap, size_t n, bool finished) {
+        return snap.sessions.size() == n && std::all_of(snap.sessions.begin(), snap.sessions.end(), [&](auto& v) {
+                   return v.map.turnEndedAt.has_value() == finished;
+               });
+    };
+    Check(append(first, meta + start) && append(second, head + user), "invented records");
+    Store reader;
+    Roots roots{{codex, &kRollout}, {omp, &kMessages}};
+    reader.Discover(roots, false);
+    auto poll = [&] { return reader.Poll(now, false); };
+    Check(same(poll(), 2, false), "both running");
+    uint64_t cold = reader.bytes;
+    poll();
+    Check(reader.bytes == cold, "unchanged records cost no read");
+    append(first, done.substr(0, done.size() - 1));
+    append(second, stop.substr(0, stop.size() - 1));
+    Check(same(poll(), 2, false), "a complete object without a newline still waits");
+    append(first, "\n");
+    append(second, "\n");
+    auto ended = poll();
+    Check(same(ended, 2, true) && !ended.sessions[0].map.turnAborted && ended.sessions[1].map.turnAborted,
+          "only the completed turn is done");
+    Check(reader.bytes == cold + done.size() + stop.size(), "partial bytes consumed once");
+    auto huge = std::string(9 * 1024 * 1024, 'q');
+    append(first, "bad json\n{\"padding\":\"" + huge + "\"," + start.substr(1));
+    append(second, "{\"padding\":\"" + huge + "\"," + user.substr(1));
+    // Resuming a recently finished log does not require a directory or last-write notification.
+    for (int i = 0; i < 4; i++) Check(same(poll(), 2, true), "still in long strings");
+    Check(same(poll(), 2, false), "both long lines committed at their newlines after broken input");
+    auto giant = codex + L"\\rollout-large.jsonl";
+    {
+        HANDLE file = CreateFileW(giant.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return 2;
+        DWORD n = 0;
+        DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &n, nullptr);
+        auto header = line(R"("type":"session_meta","payload":{"id":"big"})");
+        WriteFile(file, header.data(), DWORD(header.size()), &n, nullptr);
+        LARGE_INTEGER where{};
+        where.QuadPart = 256 * 1024 * 1024;
+        SetFilePointerEx(file, where, nullptr, FILE_BEGIN);
+        std::string tail = "\n" + start;
+        WriteFile(file, tail.data(), DWORD(tail.size()), &n, nullptr);
+        CloseHandle(file);
+    }
+    uint64_t prior = reader.bytes;
+    reader.Discover(roots, false);
+    Check(same(poll(), 3, false) && reader.bytes - prior <= 448 * 1024, "256 MiB record has a bounded first read");
+    prior = reader.bytes;
+    auto step =
+        line(R"("type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c"})") +
+        line(R"("type":"response_item","payload":{"type":"function_call_output","call_id":"c"})");
+    constexpr int rounds = 2000;
+    double cpu = 0;
+    for (int i = 0; i < rounds; i++) {
+        if (!append(giant, step)) return 2;
+        double t = CpuMs();
+        poll();
+        cpu += CpuMs() - t;
+    }
+    printf("Reader CPU %.2f ms for %d append/poll cycles, %llu bytes\n", cpu, rounds, reader.bytes - prior);
+    Check(reader.bytes - prior == step.size() * rounds, "only the appended bytes");
+    reader.Discover({}, false);
+    Check(poll().sessions.empty(), "vanished folders forgotten");
+    return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--survey") return Survey();
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--records") return Records(argv[2]);
     if (argc < 4) {
         fwprintf(stderr, L"usage: run-host <runtime dll> <mod dll> <data folder> [options] [steps]\n");
         return 2;

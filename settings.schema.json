@@ -504,8 +504,8 @@
             "zh": "位置"
           },
           "about": {
-            "ko": "카드가 놓이는 곳입니다. 세션이 여럿이면 이 자리에서부터 먼저 온 순서로 쌓이고, 가운데 자리는 위아래로 고르게 퍼집니다",
-            "en": "Where cards appear. Multiple sessions stack in order of arrival from this position, spreading evenly up and down at center positions",
+            "ko": "Claude Code, Codex, omp 카드가 놓이는 곳입니다. 세션이 여럿이면 이 자리에서부터 먼저 온 순서로 쌓이고, 가운데 자리는 위아래로 고르게 퍼집니다",
+            "en": "Where Claude Code, Codex and omp cards appear. Multiple sessions stack in order of arrival from this position, spreading evenly up and down at center positions",
             "ja": "カードを配置する場所です。セッションが複数ある場合は到着順にこの位置から積み重なり、中央の位置では上下に均等に広がります",
             "zh": "卡片显示的位置。有多个会话时按先后顺序从此处堆叠，居中位置则会向上下均匀展开"
           }
@@ -541,8 +541,8 @@
             "zh": "排列方式"
           },
           "about": {
-            "ko": "위·아래 자리에서 카드를 세로로 쌓거나 가로로 한 줄에 놓습니다. 줄이 화면 너비를 넘으면 오래된 카드부터 알약으로 접힙니다. 가운데 왼쪽·오른쪽 자리는 세로뿐입니다",
-            "en": "Stack cards vertically or in a row at top and bottom. If a row exceeds screen width, older cards collapse into pills first. Middle left/right only stacks vertically",
+            "ko": "위와 아래 자리에서 카드를 세로로 쌓거나 가로로 한 줄에 놓습니다. 줄이 화면 너비를 넘으면 오래된 카드부터 알약으로 접힙니다. 가운데 왼쪽과 오른쪽 자리는 세로뿐입니다",
+            "en": "Stack cards vertically or in a row at top and bottom. If a row exceeds screen width, older cards collapse into pills first. Middle left and right only stack vertically",
             "ja": "上下の位置ではカードを縦に積むか横に 1 列で並べます。画面幅を超えると古いカードからピルに折りたたまれます。中央の左右は縦のみです",
             "zh": "在上下位置可将卡片纵向堆叠或横向排成一行。超出屏幕宽度时，较早的卡片会先折叠为胶囊。左右居中位置仅支持纵向"
           }
@@ -834,9 +834,9 @@
             "zh": "展开方式"
           },
           "about": {
-            "ko": "평소에는 한 줄 알약이고 포인터를 올리면 카드로 펼칩니다. 승인·질문을 기다릴 때와 끝났을 때는 저절로 펼칩니다",
+            "ko": "평소에는 한 줄 알약이고 포인터를 올리면 카드로 펼칩니다. 승인이나 질문을 기다릴 때와 끝났을 때는 저절로 펼칩니다",
             "en": "Shows as a single-line pill by default and expands into a card on hover. Automatically expands when waiting for approvals or questions, and when finished",
-            "ja": "通常は1行のピルとして表示され、ポインターを合わせるとカードに展開します。承認や質問の待機中、および完了時は自動的に展開します",
+            "ja": "通常は 1 行のピルとして表示され、ポインターを合わせるとカードに展開します。承認や質問の待機中、および完了時は自動的に展開します",
             "zh": "平时显示为单行胶囊，鼠标悬停时展开为卡片。等待批准或提问以及完成时会自动展开"
           }
         },
@@ -864,15 +864,15 @@
           "type": "bool",
           "default": true,
           "name": {
-            "ko": "카드에서 승인·질문 답하기",
+            "ko": "카드에서 승인과 질문 답하기",
             "en": "Answer approvals and questions on cards",
-            "ja": "カードで承認・質問に応答",
+            "ja": "カードで承認と質問に応答",
             "zh": "在卡片中回复批准与提问"
           },
           "about": {
-            "ko": "Bloom 설정 › 알림의 '알림 카드에서 승인'이 받은 Claude Code의 권한 요청과 질문을 이 카드에서 허용·거절하거나 답합니다. 끄면 Bloom 알림 카드가 받습니다",
+            "ko": "Bloom 설정 › 알림의 '알림 카드에서 승인'이 받은 Claude Code의 권한 요청과 질문을 이 카드에서 허용하거나 거절하고 답합니다. 끄면 Bloom 알림 카드가 받습니다",
             "en": "Handle Claude Code permission requests and questions received via 'Approve from notification card' in Bloom Settings › Notifications directly on this card. When off, Bloom notification cards handle them",
-            "ja": "Bloom 設定 › 通知の '通知カードで承認' が受け取った Claude Code の権限リクエストや質問に対し、このカードで許可・拒否や回答を行います。オフにすると Bloom の通知カードが受け取ります",
+            "ja": "Bloom 設定 › 通知の '通知カードで承認' が受け取った Claude Code の権限リクエストや質問に対し、このカードで許可や拒否、回答を行います。オフにすると Bloom の通知カードが受け取ります",
             "zh": "在此卡片中允许、拒绝或回答由 Bloom 设置 › 通知中的 '在通知卡片中批准' 接收到的 Claude Code 权限请求与提问。关闭后由 Bloom 通知卡片处理"
           }
         },
@@ -944,10 +944,47 @@
             "zh": "主题"
           },
           "about": {
-            "ko": "카드의 라이트·다크입니다. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다",
-            "en": "Light or dark theme for cards. When used as a Bloom add-on, it follows Bloom's theme",
-            "ja": "カードのライト・ダークテーマです。Bloom アドオンとして使用する場合は Bloom のテーマに従います",
-            "zh": "卡片的浅色或深色主题。作为 Bloom 插件使用时将跟随 Bloom 的主题"
+            "ko": "카드의 라이트와 다크 테마입니다. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다",
+            "en": "Light or dark theme for cards. Follows Bloom's theme when used as a Bloom add-on",
+            "ja": "カードのライトとダークテーマです。Bloom アドオンとして使うときは Bloom のテーマに従います",
+            "zh": "卡片的浅色或深色主题。作为 Bloom 插件使用时跟随 Bloom 的主题"
+          }
+        },
+        {
+          "key": "pill.uiStyle",
+          "type": "choice",
+          "default": "default",
+          "options": [
+            {
+              "value": "default",
+              "name": {
+                "ko": "기본",
+                "en": "Default",
+                "ja": "デフォルト",
+                "zh": "默认"
+              }
+            },
+            {
+              "value": "dew",
+              "name": {
+                "ko": "글래스",
+                "en": "Glass",
+                "ja": "ガラス",
+                "zh": "玻璃"
+              }
+            }
+          ],
+          "name": {
+            "ko": "스타일",
+            "en": "Style",
+            "ja": "スタイル",
+            "zh": "风格"
+          },
+          "about": {
+            "ko": "Bloom 애드온으로 쓰면 Bloom의 스타일을 따릅니다",
+            "en": "Follows Bloom's style when used as a Bloom add-on",
+            "ja": "Bloom アドオンとして使う場合は Bloom のスタイルに従います",
+            "zh": "作为 Bloom 插件使用时，跟随 Bloom 风格"
           }
         },
         {

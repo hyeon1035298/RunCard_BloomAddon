@@ -9,12 +9,16 @@ GNU General Public License, version 3 only (`LICENSE`). It combines the parts be
 program `tools/card-host.cpp` were written for this add-on. The card's layout follows a
 run-status card design shared by @eliakuratli (a picture of a UI, no code).
 
-## Claude's mark
+## Session marks
 
-The mark in each card's disc (`kClaudeMark` in `mod/rc_draw.h`) is Claude's logo, a trademark of
+The Claude Code mark (`kClaudeLogo` in `mod/rc_draw.h`) is Anthropic's logo, a trademark of
 Anthropic PBC, shown only to say the cards are about Claude Code's sessions. Its path data is the
-`claude.svg` of Simple Icons (https://simpleicons.org, data under CC0-1.0); the trademark stays its
+`anthropic.svg` of Simple Icons (https://simpleicons.org, data under CC0-1.0); the trademark stays its
 owner's and is not under this add-on's license.
+
+The Codex mark (`kOpenAiLogo`) is the OpenAI logo from Bloom's `openai.svg`, shown only to identify
+Codex sessions. It remains a trademark of OpenAI, not covered by the add-on's license. The omp mark
+is a terminal prompt drawn as text.
 
 ## The transcript reader (GPL-3.0-only, with MIT parts)
 
@@ -79,6 +83,6 @@ Microsoft is included in this repository or in the release zip.
 
 ## Fonts and icons
 
-The add-on asks Windows for Segoe UI and Malgun Gothic, Cascadia Mono (Consolas without it),
+The add-on asks Windows for Segoe UI, Malgun Gothic and Consolas,
 and for the glyphs of Segoe Fluent Icons (Segoe MDL2 Assets on older systems). No font is
 included. The mark on a card is not a font glyph: see "Claude's mark" above.

@@ -3,12 +3,16 @@
 // Run card: the line to Bloom. Bloom serves a named pipe (Bloom.run-card.<session>.<user SID>, this Windows user's
 // only); the card holds one connection to it on a thread of its own, tries again every few seconds while Bloom is
 // not there, and makes sure the other end is this user's Bloom.exe in this Windows session: the pipe's owner is this
-// user (a pipe someone else made first under the same name is not), and its server runs in this session. Bloom passes on the permission requests and questions
-// Claude Code asks through Bloom's hook, and takes the answers back; the card also asks Bloom to open a session.
-// One UTF-8 JSON object per line (the protocol: Bloom's src/Bloom/App/RunCardProtocol.cs).
+// user (a pipe someone else made first under the same name is not), and its server runs in this session. Bloom passes
+// on the permission requests and questions Claude Code asks through Bloom's hook, and takes the answers back; the card
+// also asks Bloom to open a session. One UTF-8 JSON object per line (the protocol: Bloom's
+// src/Bloom/App/RunCardProtocol.cs).
 //
 // The thread hands each line to the window as a message: (msg, kLine, new std::string) — the window deletes it —
 // and (msg, kUp, 0) / (msg, kDown, 0) when the line comes up or goes. Sending is the window's, at any time.
+//
+// What the thread works with (Line) is shared by it and the Link, and goes with the last of them: a thread held up in a
+// call to the system may end after the Link and the window are gone.
 
 #pragma once
 
@@ -18,6 +22,7 @@
 
 #include <atomic>
 #include <cwctype>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -55,38 +60,45 @@ public:
     }
 
     bool Start(HWND to, UINT msg) {
-        to_ = to;
-        msg_ = msg;
-        name_ = PipeName();
-        test_ = GetEnvironmentVariableW(L"RUN_CARD_PIPE", nullptr, 0) > 0;
-        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!stop_) return false;
-        thread_ = CreateThread(nullptr, 0, &Link::Main, this, 0, nullptr);
-        return thread_ != nullptr;
+        auto line = std::make_shared<Line>();
+        line->to = to;
+        line->msg = msg;
+        line->name = PipeName();
+        line->test = GetEnvironmentVariableW(L"RUN_CARD_PIPE", nullptr, 0) > 0;
+        line->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!line->stop) return false;
+        auto share = std::make_unique<std::shared_ptr<Line>>(line);
+        thread_ = CreateThread(nullptr, 0, &Link::Main, share.get(), 0, nullptr);
+        if (!thread_) return false;
+        share.release();  // the thread's (Main)
+        line_ = std::move(line);
+        return true;
     }
 
-    void Stop() {
-        if (stop_) SetEvent(stop_);
-        if (thread_) {
-            WaitForSingleObject(thread_, 3000);
-            CloseHandle(thread_);
-            thread_ = nullptr;
-        }
-        if (stop_) CloseHandle(stop_);
-        stop_ = nullptr;
+    // Ends the line: nothing more is posted to the window. False when the thread did not end in kStopMs: it ends on its
+    // own later, and the DLL with its code has to stay until then.
+    bool Stop() {
+        if (!thread_) return true;
+        line_->to = nullptr;
+        SetEvent(line_->stop);
+        bool ended = WaitForSingleObject(thread_, kStopMs) == WAIT_OBJECT_0;
+        CloseHandle(thread_);
+        thread_ = nullptr;
+        return ended;
     }
 
-    bool Up() const { return up_; }
-    DWORD BloomPid() const { return bloomPid_; }
+    bool Up() const { return line_ && line_->up; }
+    DWORD BloomPid() const { return line_ ? line_->bloomPid.load() : 0; }
 
     // Sends one line (a newline is added); false when there is no line to Bloom, a write on it failed already (it is
     // ending), or the write did not go through.
     // On explorer's UI thread: waits at most kWriteMs (Bloom reads all the time, so a write normally goes at once).
-    bool Send(const std::string& line) {
-        std::lock_guard<std::mutex> hold(write_);
-        HANDLE pipe = pipe_.load();
-        if (!pipe || broken_) return false;
-        std::string out = line + "\n";
+    bool Send(const std::string& text) {
+        if (!line_) return false;
+        std::lock_guard<std::mutex> hold(line_->write);
+        HANDLE pipe = line_->pipe.load();
+        if (!pipe || line_->broken) return false;
+        std::string out = text + "\n";
         OVERLAPPED ov{};
         ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!ov.hEvent) return false;
@@ -99,7 +111,7 @@ public:
         if (!ok) {
             // Part of a line may have gone, and would run into the next: this connection ends (the thread connects
             // again).
-            broken_ = true;
+            line_->broken = true;
             CancelIoEx(pipe, nullptr);
         }
         return ok;
@@ -108,41 +120,8 @@ public:
 private:
     static constexpr DWORD kRetryMs = 2000;
     static constexpr DWORD kWriteMs = 500;
+    static constexpr DWORD kStopMs = 3000;
     static constexpr size_t kMaxLine = 1 << 20;  // a request is a few KB; anything this long is not one
-
-    HWND to_ = nullptr;
-    UINT msg_ = 0;
-    bool test_ = false;
-    std::wstring name_;
-    HANDLE stop_ = nullptr, thread_ = nullptr;
-    std::atomic<HANDLE> pipe_{nullptr};
-    std::atomic<bool> up_{false};
-    std::atomic<bool> broken_{false};  // a write failed: the connection ends
-    std::atomic<DWORD> bloomPid_{0};
-    std::mutex write_;
-
-    static DWORD WINAPI Main(void* self) {
-        auto* link = static_cast<Link*>(self);
-        try {
-            link->Run();
-        } catch (...) {
-            // Nothing crosses the thread's edge (explorer would end): the line ends here, as when the pipe breaks.
-            link->Drop();
-        }
-        return 0;
-    }
-
-    // The connection let go after the thread failed: no more writes to it, and the window told it is down.
-    void Drop() noexcept {
-        HANDLE pipe = nullptr;
-        try {
-            std::lock_guard<std::mutex> hold(write_);
-            pipe = pipe_.exchange(nullptr);
-        } catch (...) {
-        }
-        if (pipe) CloseHandle(pipe);
-        if (up_.exchange(false)) Post(kDown);
-    }
 
     // A piece of this process's token (TokenUser, TokenOwner) in a buffer of its own; empty when it can't be read.
     static std::vector<uint64_t> TokenPart(TOKEN_INFORMATION_CLASS what) {
@@ -194,72 +173,118 @@ private:
         return name && _wcsicmp(name + 1, L"Bloom.exe") == 0;
     }
 
-    void Post(WPARAM what, std::string* line = nullptr) {
-        if (!PostMessageW(to_, msg_, what, reinterpret_cast<LPARAM>(line))) delete line;
-    }
+    // The connection and all the thread uses.
+    struct Line {
+        std::atomic<HWND> to{nullptr};  // null once the window's side has stopped
+        UINT msg = 0;
+        bool test = false;
+        std::wstring name;
+        HANDLE stop = nullptr;
+        std::atomic<HANDLE> pipe{nullptr};
+        std::atomic<bool> up{false};
+        std::atomic<bool> broken{false};  // a write failed: the connection ends
+        std::atomic<DWORD> bloomPid{0};
+        std::mutex write;
 
-    void Run() {
-        while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
-            HANDLE pipe = CreateFileW(name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-            ULONG server = 0;
-            // The test program's stand-in Bloom (RUN_CARD_PIPE) is not a Bloom.exe.
-            if (pipe != INVALID_HANDLE_VALUE &&
-                (!OwnedByMe(pipe) || !GetNamedPipeServerProcessId(pipe, &server) || !SameSession(server) ||
-                 (!test_ && !IsBloom(server)))) {
-                CloseHandle(pipe);
-                pipe = INVALID_HANDLE_VALUE;
-            }
-            if (pipe == INVALID_HANDLE_VALUE) {
-                if (WaitForSingleObject(stop_, kRetryMs) != WAIT_TIMEOUT) return;
-                continue;
-            }
-            bloomPid_ = server;
-            broken_ = false;
-            pipe_ = pipe;
-            up_ = true;
-            Post(kUp);
-            Read(pipe);
-            {
-                std::lock_guard<std::mutex> hold(write_);
-                pipe_ = nullptr;
-            }
-            up_ = false;
-            CloseHandle(pipe);
-            Post(kDown);
-            if (WaitForSingleObject(stop_, kRetryMs) != WAIT_TIMEOUT) return;
+        ~Line() {
+            if (stop) CloseHandle(stop);
         }
-    }
 
-    // Reads lines until the pipe breaks or the card stops.
-    void Read(HANDLE pipe) {
-        OVERLAPPED ov{};
-        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ov.hEvent) return;
-        std::string pending;
-        char buffer[4096];
-        while (!broken_) {
-            ResetEvent(ov.hEvent);
-            DWORD got = 0;
-            if (!ReadFile(pipe, buffer, sizeof(buffer), nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) break;
-            HANDLE wait[2] = {stop_, ov.hEvent};
-            DWORD r = WaitForMultipleObjects(2, wait, FALSE, INFINITE);
-            if (r != WAIT_OBJECT_0 + 1) {
-                CancelIoEx(pipe, &ov);
-                GetOverlappedResult(pipe, &ov, &got, TRUE);
-                break;
+        // The connection let go after the thread failed: no more writes to it, and the window told it is down.
+        void Drop() noexcept {
+            HANDLE was = nullptr;
+            try {
+                std::lock_guard<std::mutex> hold(write);
+                was = pipe.exchange(nullptr);
+            } catch (...) {
             }
-            if (!GetOverlappedResult(pipe, &ov, &got, FALSE) || got == 0) break;
-            pending.append(buffer, got);
-            for (size_t nl; (nl = pending.find('\n')) != std::string::npos;) {
-                std::string line = pending.substr(0, nl);
-                pending.erase(0, nl + 1);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (!line.empty()) Post(kLine, new std::string(std::move(line)));
-            }
-            if (pending.size() > kMaxLine) break;
+            if (was) CloseHandle(was);
+            if (up.exchange(false)) Post(kDown);
         }
-        CloseHandle(ov.hEvent);
+
+        void Post(WPARAM what, std::string* text = nullptr) {
+            HWND window = to;
+            if (!window || !PostMessageW(window, msg, what, reinterpret_cast<LPARAM>(text))) delete text;
+        }
+
+        void Run() {
+            while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+                HANDLE made =
+                    CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+                ULONG server = 0;
+                // The test program's stand-in Bloom (RUN_CARD_PIPE) is not a Bloom.exe.
+                if (made != INVALID_HANDLE_VALUE && (!OwnedByMe(made) || !GetNamedPipeServerProcessId(made, &server) ||
+                                                     !SameSession(server) || (!test && !IsBloom(server)))) {
+                    CloseHandle(made);
+                    made = INVALID_HANDLE_VALUE;
+                }
+                if (made == INVALID_HANDLE_VALUE) {
+                    if (WaitForSingleObject(stop, kRetryMs) != WAIT_TIMEOUT) return;
+                    continue;
+                }
+                bloomPid = server;
+                broken = false;
+                pipe = made;
+                up = true;
+                Post(kUp);
+                Read(made);
+                {
+                    std::lock_guard<std::mutex> hold(write);
+                    pipe = nullptr;
+                }
+                up = false;
+                CloseHandle(made);
+                Post(kDown);
+                if (WaitForSingleObject(stop, kRetryMs) != WAIT_TIMEOUT) return;
+            }
+        }
+
+        // Reads lines until the pipe breaks or the card stops.
+        void Read(HANDLE from) {
+            OVERLAPPED ov{};
+            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) return;
+            std::string pending;
+            char buffer[4096];
+            while (!broken) {
+                ResetEvent(ov.hEvent);
+                DWORD got = 0;
+                if (!ReadFile(from, buffer, sizeof(buffer), nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) break;
+                HANDLE wait[2] = {stop, ov.hEvent};
+                DWORD r = WaitForMultipleObjects(2, wait, FALSE, INFINITE);
+                if (r != WAIT_OBJECT_0 + 1) {
+                    CancelIoEx(from, &ov);
+                    GetOverlappedResult(from, &ov, &got, TRUE);
+                    break;
+                }
+                if (!GetOverlappedResult(from, &ov, &got, FALSE) || got == 0) break;
+                pending.append(buffer, got);
+                for (size_t nl; (nl = pending.find('\n')) != std::string::npos;) {
+                    std::string text = pending.substr(0, nl);
+                    pending.erase(0, nl + 1);
+                    if (!text.empty() && text.back() == '\r') text.pop_back();
+                    if (!text.empty()) Post(kLine, new std::string(std::move(text)));
+                }
+                if (pending.size() > kMaxLine) break;
+            }
+            CloseHandle(ov.hEvent);
+        }
+    };
+
+    std::shared_ptr<Line> line_;
+    HANDLE thread_ = nullptr;
+
+    static DWORD WINAPI Main(void* share) {
+        std::unique_ptr<std::shared_ptr<Line>> own(static_cast<std::shared_ptr<Line>*>(share));
+        Line& line = **own;
+        try {
+            line.Run();
+        } catch (...) {
+            // Nothing crosses the thread's edge (explorer would end): the line ends here, as when the pipe breaks.
+            line.Drop();
+        }
+        return 0;
     }
 };
 

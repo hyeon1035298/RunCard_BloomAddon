@@ -87,6 +87,14 @@ struct Counters {
     std::atomic<uint64_t> extraParses{0};   // lines a Load parsed for their time too (json::SkimTop could not say)
 };
 
+inline auto OpenRead(const std::wstring& path, DWORD flags) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, flags, nullptr);
+    return std::unique_ptr<void, decltype(&CloseHandle)>(h == INVALID_HANDLE_VALUE ? nullptr : h, CloseHandle);
+}
+
+using Listing = std::unique_ptr<void, decltype(&FindClose)>;
+
 // ---- tail.mjs: a JSONL file that only grows -------------------------------------------------------------
 
 // A remembered byte offset, and the bytes after the last newline kept until the line is complete.
@@ -149,9 +157,8 @@ public:
         uint64_t from = st.size > max ? st.size - max : 0;
         rest_.clear();
         skipping_ = from > 0;
-        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
+        auto file = OpenRead(path, FILE_FLAG_SEQUENTIAL_SCAN);
+        if (!file) return false;
         if (counters) counters->filesOpened++;
         buf.resize(size_t(st.size - from));
         size_t got = 0;
@@ -161,11 +168,11 @@ public:
             where.Offset = DWORD(from + got);
             where.OffsetHigh = DWORD((from + got) >> 32);
             DWORD n = 0;
-            if (!ReadFile(file, buf.data() + got, want, &n, &where) || n == 0) break;
+            if (!ReadFile(file.get(), buf.data() + got, want, &n, &where) || n == 0) break;
             if (counters) counters->bytesRead += n;
             got += n;
         }
-        CloseHandle(file);
+        file.reset();
         buf.resize(got);
         Feed(buf.data(), buf.size(), line);  // one Feed: no line is put together in rest_, so every view is into buf
         offset = from + got;
@@ -236,9 +243,8 @@ private:
     template <class F>
     bool ReadRange(uint64_t from, uint64_t to, F& line, uint64_t& got) {
         got = 0;
-        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
+        auto file = OpenRead(path, FILE_FLAG_SEQUENTIAL_SCAN);
+        if (!file) return false;
         if (counters) counters->filesOpened++;
         std::string buf;
         buf.resize(size_t(std::min<uint64_t>(kChunk, to > from ? to - from : 0)));
@@ -249,13 +255,12 @@ private:
             where.Offset = DWORD(at);
             where.OffsetHigh = DWORD(at >> 32);
             DWORD n = 0;
-            if (!ReadFile(file, buf.data(), want, &n, &where) || n == 0) break;
+            if (!ReadFile(file.get(), buf.data(), want, &n, &where) || n == 0) break;
             if (counters) counters->bytesRead += n;
             Feed(buf.data(), n, line);
             at += n;
             got += n;
         }
-        CloseHandle(file);
         return true;
     }
 };
@@ -267,9 +272,8 @@ private:
 inline std::optional<std::string> TurnPromptBefore(const std::wstring& path, uint64_t end, std::string_view tail,
                                                    uint64_t budget, Counters* counters,
                                                    const std::atomic<bool>* cancel) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    auto file = OpenRead(path, FILE_FLAG_RANDOM_ACCESS);
+    if (!file) return std::nullopt;
     if (counters) counters->filesOpened++;
     json::Doc doc;
     auto has = [](std::string_view l, std::string_view what) { return l.find(what) != std::string_view::npos; };
@@ -300,7 +304,7 @@ inline std::optional<std::string> TurnPromptBefore(const std::wstring& path, uin
         where.Offset = DWORD(at - n);
         where.OffsetHigh = DWORD((at - n) >> 32);
         DWORD got = 0;
-        if (!ReadFile(file, data.data(), DWORD(n), &got, &where) || got != n) break;
+        if (!ReadFile(file.get(), data.data(), DWORD(n), &got, &where) || got != n) break;
         if (counters) counters->bytesRead += got;
         at -= n;
         scanned += n;
@@ -338,7 +342,6 @@ inline std::optional<std::string> TurnPromptBefore(const std::wstring& path, uin
             view = view.substr(0, nl);
         }
     }
-    CloseHandle(file);
     return found;
 }
 
@@ -393,18 +396,17 @@ private:
         readAt_ = now;
         all_ = 0;
         byModel_.clear();
-        HANDLE f = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, 0, nullptr);
-        if (f == INVALID_HANDLE_VALUE) return;
+        auto f = OpenRead(path_, 0);
+        if (!f) return;
         LARGE_INTEGER size{};
         std::string text;
-        if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && uint64_t(size.QuadPart) <= kSettingsMax) {
+        if (GetFileSizeEx(f.get(), &size) && size.QuadPart > 0 && uint64_t(size.QuadPart) <= kSettingsMax) {
             text.resize(size_t(size.QuadPart));
             DWORD n = 0;
-            if (!ReadFile(f, text.data(), DWORD(text.size()), &n, nullptr)) n = 0;
+            if (!ReadFile(f.get(), text.data(), DWORD(text.size()), &n, nullptr)) n = 0;
             text.resize(n);
         }
-        CloseHandle(f);
+        f.reset();
         json::Doc doc;
         if (!doc.Parse(json::TrimLine(text))) return;
         json::Val root = doc.Root();
@@ -451,6 +453,7 @@ struct Sess {
     Tail main;
     std::vector<std::unique_ptr<Sub>> subs;  // in the order they were found (Map insertion order)
     std::unordered_map<std::wstring, Sub*> subByPath;  // PathKey(path) -> its Sub
+    bool taken = false;                                // among the sessions last shown (Store::Active)
 };
 
 // A path as a key: the folder watch and the folder listing may not spell a name's case alike.
@@ -505,13 +508,14 @@ public:
             HANDLE find = FindFirstFileExW((folder + L"\\*.jsonl").c_str(), FindExInfoBasic, &d, FindExSearchNameMatch,
                                            nullptr, FIND_FIRST_EX_LARGE_FETCH);
             if (find == INVALID_HANDLE_VALUE) continue;
+            Listing listing(find, FindClose);
             std::vector<std::pair<std::wstring, Ms>> files;
             do {
                 std::wstring_view name = d.cFileName;
                 if ((d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !lotmap::EndsWith(name, L".jsonl")) continue;
                 files.emplace_back(std::wstring(name), FileTimeMs(d.ftLastWriteTime));
             } while (FindNextFileW(find, &d));
-            FindClose(find);
+            listing.reset();
             for (auto const& [name, written] : files) {
                 std::string id = lotmap::Narrow(std::wstring_view(name).substr(0, name.size() - 6));
                 if (Find(id) != nullptr) continue;
@@ -932,18 +936,24 @@ public:
         return next;
     }
 
-    // The active sessions, those with a turn open first (a quiet one waiting on an answer is not pushed out by ones
-    // that finished), then most recent first, at most kMaxSessions (prototype stateAt without the drawing).
+    // The active sessions, at most kMaxSessions of them: those with a turn open first (a quiet one waiting on an answer
+    // is not pushed out by ones that finished), of these the ones taken before (each writes in turn: by who wrote last
+    // they would come and go at every look), then most recent first.
     std::vector<Sess*> Active(Ms now, Ms activeMs) {
         std::vector<Sess*> out;
         for (auto& s : sessions_)
             if (IsActive(*s, now, activeMs)) out.push_back(s.get());
-        std::stable_sort(out.begin(), out.end(), [now](Sess* a, Sess* b) {
-            bool oa = TurnOpen(*a, now), ob = TurnOpen(*b, now);
-            if (oa != ob) return oa;
-            return a->state.lastActivity > b->state.lastActivity;
-        });
-        if (out.size() > size_t(kMaxSessions)) out.resize(size_t(kMaxSessions));
+        if (out.size() > size_t(kMaxSessions)) {
+            std::stable_sort(out.begin(), out.end(), [now](Sess* a, Sess* b) {
+                bool oa = TurnOpen(*a, now), ob = TurnOpen(*b, now);
+                if (oa != ob) return oa;
+                if (oa && a->taken != b->taken) return a->taken;
+                return a->state.lastActivity > b->state.lastActivity;
+            });
+            out.resize(size_t(kMaxSessions));
+        }
+        for (auto& s : sessions_) s->taken = false;
+        for (Sess* s : out) s->taken = true;
         return out;
     }
     std::vector<SessionView> StateAt(Ms now, Ms activeMs, bool drawsMap = true) {
@@ -1006,12 +1016,12 @@ private:
         HANDLE find = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &d, FindExSearchLimitToDirectories,
                                        nullptr, FIND_FIRST_EX_LARGE_FETCH);
         if (find == INVALID_HANDLE_VALUE) return out;
+        Listing listing(find, FindClose);
         do {
             if ((d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
                 wcscmp(d.cFileName, L".") != 0 && wcscmp(d.cFileName, L"..") != 0)
                 out.emplace_back(d.cFileName);
         } while (FindNextFileW(find, &d));
-        FindClose(find);
         return out;
     }
 
@@ -1020,6 +1030,7 @@ private:
         HANDLE find = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &d, FindExSearchNameMatch, nullptr,
                                        FIND_FIRST_EX_LARGE_FETCH);
         if (find == INVALID_HANDLE_VALUE) return;
+        Listing listing(find, FindClose);
         std::vector<std::wstring> dirs;
         std::vector<std::pair<std::wstring, std::string>> files;
         // Entries in listing order, a folder walked where it is listed (readdirSync + recursion).
@@ -1035,7 +1046,7 @@ private:
             if (isDir && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
             order.push_back({isDir, d.cFileName, FileTimeMs(d.ftLastWriteTime)});
         } while (FindNextFileW(find, &d));
-        FindClose(find);
+        listing.reset();
         for (auto const& [isDir, name, written] : order) {
             std::wstring p = dir + L"\\" + name;
             if (isDir) {
@@ -1201,10 +1212,10 @@ inline std::vector<std::wstring> DefaultRoots() {
         HANDLE f = FindFirstFileExW((parent + L"\\" + pattern).c_str(), FindExInfoBasic, &d,
                                     FindExSearchLimitToDirectories, nullptr, 0);
         if (f == INVALID_HANDLE_VALUE) return;
+        Listing listing(f, FindClose);
         do {
             if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) add(parent + L"\\" + d.cFileName);
         } while (FindNextFileW(f, &d));
-        FindClose(f);
     };
     if (!home.empty()) {
         add(home + L"\\.claude");

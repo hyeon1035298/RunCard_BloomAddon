@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              run-card
 // @name            Task Cards
-// @description     A live card for each running Claude Code session: what it does now, its steps, and its questions to answer
+// @description     Live task cards for Claude Code, Codex and omp sessions
 // @version         0.2.5
 // @author          Hyeon
 // @include         explorer.exe
@@ -19,14 +19,14 @@
 /*
 # Run Card
 
-A card on a corner or edge of a monitor for each Claude Code session that is working: what it does now and
+A card on a corner or edge of a monitor for each Claude Code, Codex or omp session that is working: what it does now and
 for how long, the model, a bar of its steps and the last few of them. At rest a card is a pill; point at it and it
-opens. When a session asks for a permission or puts a question, Bloom passes it on and the card shows it with
+opens. When Claude Code asks for a permission or puts a question, Bloom passes it on and the card shows it with
 Allow and Deny or the choices to pick; when the turn is done the card says how long it took and how many files
 changed, then goes. Several sessions stack from the chosen place.
 
-Nothing is installed into Claude Code: the cards read the transcripts Claude Code writes and the status files
-beside them, and use no tokens. At rest nothing moves or redraws.
+The cards read local transcripts and status files and use no tokens. Codex and omp sessions outside T3 Code
+are read-only. At rest nothing moves or redraws.
 */
 // ==/WindhawkModReadme==
 
@@ -57,7 +57,7 @@ beside them, and use no tokens. At rest nothing moves or redraws.
     - bottomRight: 오른쪽 아래
   - arrange: stack
     $name: 늘어놓기
-    $description: 위·아래 자리에서 카드를 세로로 쌓거나 가로로 한 줄에 놓습니다. 가운데 자리는 세로뿐입니다
+    $description: 위와 아래 자리에서 카드를 세로로 쌓거나 가로로 한 줄에 놓습니다. 가운데 자리는 세로뿐입니다
     $options:
     - stack: 세로
     - row: 가로
@@ -76,7 +76,7 @@ beside them, and use no tokens. At rest nothing moves or redraws.
     - 150: 150%
   - expand: hover
     $name: 펼치기
-    $description: 평소에는 한 줄 알약이고 포인터를 올리면 카드로 펼칩니다. 승인·질문과 완료는 저절로 펼칩니다
+    $description: 평소에는 한 줄 알약이고 포인터를 올리면 카드로 펼칩니다. 승인, 질문, 완료는 저절로 펼칩니다
     $options:
     - hover: 포인터를 올리면
     - always: 늘 펼침
@@ -84,20 +84,26 @@ beside them, and use no tokens. At rest nothing moves or redraws.
     $name: 완료 카드 남기기(초)
     $description: 턴이 끝난 뒤 카드가 이만큼 남았다가 사라집니다 (0~600). 포인터를 올리고 있으면 기다립니다
   - approvals: true
-    $name: 카드에서 승인·질문 답하기
+    $name: 카드에서 승인과 질문 답하기
     $description: Bloom의 '알림 카드에서 승인'이 받은 요청을 이 카드에서 답합니다
   - subtasks: false
     $name: 하위 작업 보기
-    $description: 켜면 하위 에이전트와 하위 세션의 단계도 메인 카드에 보입니다. 하위의 질문·승인은 꺼도 메인 카드에 나옵니다
+    $description: 켜면 하위 에이전트와 하위 세션의 단계도 메인 카드에 보입니다. 하위의 질문과 승인은 꺼도 메인 카드에 나옵니다
   $name: 카드
 - pill:
   - theme: system
     $name: 테마
-    $description: 카드의 라이트·다크. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다
+    $description: 카드의 라이트와 다크 테마입니다. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다
     $options:
     - system: Windows 작업표시줄 테마
     - dark: 다크
     - light: 라이트
+  - uiStyle: default
+    $name: 스타일
+    $description: Bloom 애드온으로 쓰면 Bloom의 스타일을 따릅니다
+    $options:
+    - default: 기본
+    - dew: 글래스
   - width: same
     $name: 접힌 모양
     $description: 접힌 카드의 모양. 같은 길이면 펼친 카드와 같은 너비이고 넘치는 글은 줄임표로 줄입니다. 아이콘만이면 동그란 아이콘 하나로 줄어들고, 포인터를 올리면 카드로 펼쳐집니다
@@ -160,12 +166,15 @@ extern "C" HRESULT WINAPI CreateDispatcherQueueController(DispatcherQueueOptions
 #include <winrt/Windows.UI.h>
 #include <winrt/base.h>
 
-#include "bloom_accent.h"
+#include "bloom_settings.h"
+#include "taskbar_thread.h"
 #include "si/si_store.h"
 #include "rc_draw.h"
 #include "rc_glass.h"
+#include "rc_hit.h"
 #include "rc_link.h"
 #include "rc_model.h"
+#include "rc_records.h"
 #include "rc_place.h"
 
 namespace wfn = winrt::Windows::Foundation::Numerics;
@@ -237,10 +246,9 @@ bool TestMode() {
     return test;
 }
 
-// Windows' animation effects (Settings > Accessibility > Visual effects), read as each change begins.
+// Full motion follows Bloom, Windows and energy saver. Reduced motion permits only fades.
 bool Animations() {
-    BOOL on = TRUE;
-    return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0) || on;
+    return bloom::Moves();
 }
 
 HINSTANCE ModuleInstance() {
@@ -251,18 +259,18 @@ HINSTANCE ModuleInstance() {
 }
 
 std::optional<std::wstring> ReadText(const std::wstring& path, DWORD maxBytes = 256 * 1024) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    auto file = si::store::OpenRead(path, 0);
+    if (!file) return std::nullopt;
     LARGE_INTEGER size{};
     std::string bytes;
-    bool ok = GetFileSizeEx(file, &size) && size.QuadPart <= maxBytes;
+    bool ok = GetFileSizeEx(file.get(), &size) && size.QuadPart <= maxBytes;
     if (ok) {
         bytes.resize(size_t(size.QuadPart));
         DWORD read = 0;
-        ok = bytes.empty() || (ReadFile(file, bytes.data(), DWORD(bytes.size()), &read, nullptr) && read == bytes.size());
+        ok = bytes.empty() ||
+             (ReadFile(file.get(), bytes.data(), DWORD(bytes.size()), &read, nullptr) && read == bytes.size());
     }
-    CloseHandle(file);
+    file.reset();
     if (!ok) return std::nullopt;
     int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), int(bytes.size()), nullptr, 0);
     std::wstring text(n, L'\0');
@@ -278,6 +286,12 @@ FILETIME FileTime(const std::wstring& path) {
 
 bool SameTime(const FILETIME& a, const FILETIME& b) {
     return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
+}
+
+bool Missing(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    DWORD why = GetLastError();
+    return why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND;
 }
 
 bool IsDir(const std::wstring& path) {
@@ -342,6 +356,7 @@ struct Config {
     bool approvals = true;
     bool subtasks = false;  // card.subtasks: subs' steps on the main card (else its own only)
     ThemeChoice theme = ThemeChoice::System;
+    bloom::Style style = bloom::Style::kDefault;  // Bloom's theme (pill.uiStyle)
     // pill.width, a folded card's shape: a pill as wide as a card, one as wide as its words, or the mark alone.
     enum class Fold { Same, Fit, Icon } fold = Fold::Same;
 };
@@ -370,17 +385,15 @@ Config ReadConfig() {
     c.subtasks = Wh_GetIntSetting(L"card.subtasks") != 0;
     std::wstring theme = StringSetting(L"pill.theme");
     c.theme = theme == L"dark" ? ThemeChoice::Dark : theme == L"light" ? ThemeChoice::Light : ThemeChoice::System;
+    c.style = bloom::StyleOf(StringSetting(L"pill.uiStyle"));
     std::wstring fold = StringSetting(L"pill.width");
     c.fold = fold == L"fit" ? Config::Fold::Fit : fold == L"icon" ? Config::Fold::Icon : Config::Fold::Same;
     return c;
 }
 
 // ============================================================================
-// Bloom's accent (its settings.json: "accent", a preset, or "custom" with "accentCustom" #RRGGBB, the light
-// theme's colour): the pairs and their reading are common/bloom_accent.h's.
+// Bloom's accent, glass and animation.
 // ============================================================================
-
-using bloom::AccentPair;
 
 // Looked at every tick: the folder is looked up once (again only while it could not be). The test program gives a
 // file of its own (RUN_CARD_BLOOM), so a test never reads Bloom's.
@@ -391,32 +404,14 @@ const std::wstring& BloomSettingsPath() {
     return path;
 }
 
-// What the cards take from Bloom's settings.json: its accent, its glass (유리 효과 "transparency": "system" or
-// "off"; 유리 투명도 "glassTransparency", 15-75, default 30) and its style ("uiStyle": "dew" is 이슬; anything else,
-// or no key as an older Bloom writes none, the default).
-struct BloomPrefs {
-    AccentPair accent = bloom::kDefaultAccent;
-    bool transparency = true;
-    int glassTransparency = 30;
-    bool dew = false;
-};
-
-BloomPrefs ReadBloom() {
-    BloomPrefs b;
+// Keep the last good settings even if a partial write happens to end at a closing brace. The test host's file
+// takes the same path through the shared reader.
+std::optional<bloom::Prefs> ReadBloom() {
     auto text = ReadText(BloomSettingsPath(), 4 * 1024 * 1024);
+    if (!text && Missing(BloomSettingsPath())) return bloom::Prefs{};
     wdj::JsonObject o{nullptr};
-    if (!text || !wdj::JsonObject::TryParse(*text, o)) return b;
-    auto str = [&](PCWSTR name, PCWSTR fallback) {
-        return o.HasKey(name) && o.GetNamedValue(name).ValueType() == wdj::JsonValueType::String
-                   ? std::wstring(o.GetNamedString(name))
-                   : std::wstring(fallback);
-    };
-    b.accent = bloom::ResolveAccent(str(bloom::kSettingsAccent, bloom::kAccentPresets[0].key), str(bloom::kSettingsAccentCustom, L"")).value_or(b.accent);
-    b.transparency = str(L"transparency", L"system") != L"off";
-    if (o.HasKey(L"glassTransparency") && o.GetNamedValue(L"glassTransparency").ValueType() == wdj::JsonValueType::Number)
-        b.glassTransparency = int(std::lround(o.GetNamedNumber(L"glassTransparency")));
-    b.dew = str(L"uiStyle", L"default") == L"dew";
-    return b;
+    if (!text || !wdj::JsonObject::TryParse(*text, o)) return std::nullopt;
+    return bloom::PrefsIn(Narrow(*text));
 }
 
 // Windows' 투명 효과 (Personalization > Colors), on when it isn't set, as Bloom reads it.
@@ -592,15 +587,15 @@ void RaiseSession(DWORD pid) {
     std::map<DWORD, DWORD> parent;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
+        winrt::handle snapshot{snap};
         PROCESSENTRY32W pe{};
         pe.dwSize = sizeof(pe);
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
             parent[pe.th32ProcessID] = pe.th32ParentProcessID;
-        CloseHandle(snap);
     }
     for (int hop = 0; pid && hop < 12; hop++) {
         if (HWND w = MainWindowOf(pid)) {
-            if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+            if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
             SetForegroundWindow(w);
             return;
         }
@@ -614,7 +609,7 @@ void RaiseSession(DWORD pid) {
 // ============================================================================
 
 constexpr PCWSTR kClass = L"RunCardWindow_" WH_MOD_ID;
-constexpr PCWSTR kUnderClass = L"RunCardUnder_" WH_MOD_ID;  // 이슬's glass, under the cards' window
+constexpr PCWSTR kUnderClass = L"RunCardUnder_" WH_MOD_ID;  // the shadows and the glass, under the cards' window
 constexpr UINT kSnapshotMsg = WM_APP + 1;  // wParam: the folder's index, lParam: a boxed snapshot
 constexpr UINT kSettingsMsg = WM_APP + 2;
 constexpr UINT kLinkMsg = WM_APP + 3;      // rc::Link's messages
@@ -643,7 +638,8 @@ constexpr int kFadeMs = 160;      // a card coming or going
 constexpr double kOrphanMs = 180000;  // an open turn with no session file and no line for this long has ended
 constexpr double kStopWaitMs = 5000;  // a Stop pressed waits this long for the turn to end before it can be pressed again
 constexpr float kGap = 8;         // between stacked cards
-constexpr double kRingTurnMs = 1000;
+constexpr double kRingTurnMs = 1100;
+constexpr int kSweeps = 3;
 constexpr double kFrameMs = 1000.0 / 60;  // the ring turns at most 60 times a second
 constexpr int kMaxCards = 6;
 // A session Bloom said takes no words is asked again this long after its card came (T3 Code may not have written the
@@ -659,10 +655,13 @@ constexpr UINT kEmptyTickMs = kRescanTicks * kTickMs;
 // A folder whose reader ended by itself (it does only when even starting over failed, memory running out) is read anew
 // this much later (kReaderTimer), that folder alone.
 constexpr UINT_PTR kReaderTimer = 7;
+constexpr UINT_PTR kFadeTimer = 8;
 constexpr UINT kReaderAgainMs = 10000;
 // Bloom's `kin` (a session's parent and sub-sessions in T3 Code): asked when a card comes and this often while it is
-// there; a new card waits this long for the answer (a sub-session's gets none of its own), once Bloom answers `kin`.
+// there; a new card waits this long for the answer (a sub-session's gets none of its own), once Bloom answers `kin`. A
+// sub-session that has none of its own is asked about less often: many may run, and few start any.
 constexpr double kKinEveryMs = 3000;
+constexpr double kKinLoneMs = 15000;
 constexpr double kKinWaitMs = 800;
 
 std::atomic<HWND> g_window{};
@@ -680,6 +679,7 @@ private:
     struct Folder {
         std::wstring dir;  // the settings folder (projects\ and sessions\ under it)
         std::unique_ptr<si::Reader> reader;
+        std::unique_ptr<rc::records::Reader> records;
         std::shared_ptr<const si::Snapshot> snap;
         std::map<std::wstring, Status> status;  // by file name
     };
@@ -694,6 +694,7 @@ private:
         rc::View drawn = rc::View::Pill;
         rc::Pointer ptr;
         rc::Laid laid;
+        rc::Stage stage;      // where composition shows it now (At)
         rc::Box box;          // where it is going, DIPs in the window
         rc::Box from;         // where it was before its latest move (the region covers the way between)
         bool rescaled = false;  // the scale changed since its last layout: `box` is where it is on the screen (Place)
@@ -709,7 +710,7 @@ private:
         wuc::CompositionEllipseGeometry ringGeom{nullptr};
         wuc::CompositionColorBrush ringBrush{nullptr};
         wuc::SpriteVisual glass{nullptr};  // the blur behind the card (Bloom's glass), under its picture
-        std::unique_ptr<rc::glass::Chrome::Piece> dew;  // ... in 이슬: its shadows, glass and outer line (chrome_)
+        std::unique_ptr<rc::glass::Chrome::Piece> under;  // its shadows and the glass in chrome_ (then not in `glass`)
         bool spinning = false;
         double stopAt = 0;  // Stop was pressed then: the button waits a while (a second Esc opens Claude Code's rewind)
         // Its changes (rc::Motion): when each began (Tick) and the card (and Bloom's request) it began from.
@@ -735,6 +736,7 @@ private:
         wuc::CompositionLinearGradientBrush band{nullptr};
         std::string shineKey;
         bool shining = false;
+        double shineUntil = 0;  // zero until this turn's first sweep; resizing never starts another set
         // 보내기 (a T3 session's card): Bloom's word on it, its row to type in, and what came of a send.
         bool canSay = false;     // Bloom said the session takes words
         bool canStop = false;    // ... and a stop (T3 Code interrupts the thread's turn)
@@ -752,11 +754,13 @@ private:
         std::wstring draft;      // the words typed, while the edit box is elsewhere
         std::string draftFor;    // ... the session the row answered when they were begun (empty: no words); they go there
         bool draftAsk = false;   // ... and it was open for that session's question then (rc::SayTarget)
+        double draftAskAt = 0;   // ... which one (askAt), while its choices have not come (draftRequest empty)
         std::string draftRequest, sentRequest;  // the question the words belonged to when typing began
         std::wstring reviewNote;  // a rejected answer needs an edit before it can target a different question
         std::wstring sent;       // the words gone to Bloom: back in the box when they did not go
-        std::string sentFor;     // ... and their draftFor, draftAsk, back with them
+        std::string sentFor;     // ... and their draftFor, draftAsk, draftAskAt, back with them
         bool sentAsk = false;
+        double sentAskAt = 0;
         std::wstring note;       // what came of the send, shown a while
         bool noteBad = false;
         bool sending = false;
@@ -767,7 +771,9 @@ private:
     rc::Palette look_{};
     bool glass_ = false;  // the cards are glass, as Bloom's windows are now
     uint64_t lookId_ = 0;
-    FILETIME bloomSeen_{};
+    bloom::Prefs bloom_;  // Bloom's settings as last read whole
+    bool motion_ = true, fades_ = true;
+    FILETIME bloomSeen_{};  // ... the file's time then
     std::vector<Folder> folders_;
     std::vector<std::unique_ptr<Slot>> slots_;
     std::map<std::string, rc::Ask> asks_;  // Bloom's requests, by session
@@ -782,6 +788,7 @@ private:
     std::map<std::string, rc::SubNumbers> subNos_;  // each card's subs' numbers for its turn ("[S1]"), by session
     bool kinHeard_ = false;  // this Bloom answers `kin`: a new card waits a moment for its answer
     uint64_t arrivals_ = 0;
+    std::map<std::string, uint64_t> arrived_;  // the sessions worth a card and the number each came with (Update)
     double statusAt_ = 0, rescanAt_ = 0, tickAt_ = 0;  // when the tick last read the status files, the folders, all (Tick)
     bool idle_ = false;        // no card and none waiting: the tick is kIdleTickMs (Pace)
     bool empty_ = false;       // ... and no session in any snapshot: kEmptyTickMs
@@ -803,7 +810,10 @@ private:
     size_t edgeWant_ = 0;       // ... until there are as many as this again
     bool edgesStale_ = true;    // not read while there were no cards
     bool tracking_ = false;
-    std::optional<std::pair<std::string, rc::Act>> press_;
+    std::optional<rc::Press> press_;  // where the mouse button is down
+    POINT pressAt_{};                 // ... the pointer then
+    POINT pointer_{};                 // the pointer as last heard of, while tracking_
+    uint64_t asked_ = 0;              // requests and questions that came (rc::Ask::number)
     // A question just picked, the card to turn on from it (kPageTimer): the card, the request, the question.
     struct Turn {
         std::string card, ask;
@@ -844,29 +854,33 @@ private:
     wuc::ContainerVisual rootVisual_{nullptr};
     wuc::ImplicitAnimationCollection moves_{nullptr};
     wuc::CompositionBackdropBrush backdrop_{nullptr};  // what is behind the window, blurred (every glass shares it)
-    wuc::CompositionEffectBrush frost_{nullptr};       // backdrop_ with the theme's luminosity layer (rc_glass.h)
-    rc::glass::Frost frostFor_;                        // what frost_ was made with (the theme, the see-through, the style)
+    wuc::CompositionEffectBrush frost_{nullptr};       // backdrop_ under the look's frost (bloom_frost.h)
+    bloom::Frost frostFor_{};                          // what frost_ was made with
     bool plainGlass_ = false;                          // the effect failed: the glass is backdrop_ alone
-    // 이슬 (Bloom's style, rc_dew.h): what lies past a card's picture (its shadows, its glass, its dark outer line) is
-    // drawn in a window of its own under the cards', as large, that lets every click through. Both are there only
-    // while 이슬 is the style; the default style has neither.
+    // What lies past a card's picture, its shadows and with them its glass, is drawn in a window of its own under the
+    // cards', as large, that lets every click through.
     HWND under_ = nullptr;
     wucd::DesktopWindowTarget underTarget_{nullptr};
     std::unique_ptr<rc::glass::Chrome> chrome_;
-    bool dewFailed_ = false;  // it could not be made: 이슬's cards keep their glass in their own window, with no shadow
-    bool gliding_ = false;    // the regions are the moving cards' boxes (SetRegion): kRegionTimer sets their shapes
+    bool underFailed_ = false;  // it could not be made: the cards keep their glass in their own window, with no shadow
+    bool gliding_ = false;      // the regions are the moving cards' boxes (SetRegion): kRegionTimer sets their shapes
 
     // ---- helpers ----
     void ReadLook(bool force);
+    void ReadMotion();
     void TickBody(bool rescan = true);
     void CatchUp();
     void Pace();
     void EdgeTimer(bool on);
-    void Frost(const rc::glass::Frost& frost);
+    void Frost(const bloom::Frost& frost);
     wuc::CompositionBrush GlassBrush() const;
-    bool EnterDew();
-    void LeaveDew();
-    void DewPiece(Slot& s);
+    void FitWidth();
+    void Refit();
+    bool Whole(const Slot& s, const rc::Ask& a);
+    bool FitLines(const Slot& s, rc::Ask& a);
+    void EnterUnder();
+    void LeaveUnder();
+    void UnderPiece(Slot& s);
     void PlaceUnder();
     rc::Box Covered(const Slot& s, bool moving) const;
     void StartReaders();
@@ -881,13 +895,14 @@ private:
     void Draw(Slot& s, rc::View view, const rc::Size* measured = nullptr, double at = -1);
     void MakeVisuals(Slot& s);
     void Spin(Slot& s, bool on);
-    void Shine(Slot& s);
+    bool Shine(Slot& s);
     void Changes(Slot& s, const rc::Card& next, const rc::Ask* ask, double now);
     rc::Motion MotionOf(const Slot& s, double now) const;
     bool Moving(const Slot& s, double now) const;
     double SayEnd(const Slot& s) const;
     void AnimateClip(Slot& s, rc::Size from, float fromR, rc::Size to, float toR, double ms, const float (&ease)[4]);
     void FadeOut(Slot& s);
+    void Retire();
     void SetRegion(bool moving);
     void SettleRegion();
     void ArmFrames();
@@ -898,12 +913,16 @@ private:
                const std::string& phase,
                double pid,
                double since,
-               const std::string& request);
+               const std::string& request,
+               const std::string& company);
     bool ShowsRequest(const Slot* s, const rc::Ask& a) const;
     void ReturnUnshown();
     std::string CardFor(const std::string& session) const;
     std::wstring SubWho(const std::string& session) const;
-    Slot* At(POINT client, rc::Hit* hit);
+    Slot* At(POINT client, rc::Hit* hit, double from, double to) const;
+    std::pair<double, double> MessageTicks() const;
+    bool Relight(double now);
+    rc::Press PressOn(const Slot& s, const rc::Hit& hit) const;
     void OnMouse(UINT msg, LPARAM lParam);
     void OnLeave();
     void Act(Slot& s, const rc::Hit& hit);
@@ -939,6 +958,16 @@ private:
     bool DeviceLost(HRESULT hr) const {
         return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == D2DERR_RECREATE_TARGET;
     }
+    // Why a drawing ended (called in the handler that caught it).
+    static HRESULT DrawError() {
+        try {
+            throw;
+        } catch (const rc::DrawFailed& e) {
+            return e.hr;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
     void Recover();
     // The transcripts' clock (a turn's and a step's times, the clocks drawn), and the one the motions and waits go by.
     double Now() const { return NowMs(); }
@@ -948,7 +977,7 @@ private:
     // Every pill's width with pill.width = same: a card's, or in a row a shorter one, so folding a card narrows the
     // row; 0 with fit.
     float PillW() const {
-        return cfg_.fold != Config::Fold::Same ? 0 : rc::Across(cfg_.anchor, cfg_.row) ? rc::kRowPillW : rc::kCardW;
+        return cfg_.fold != Config::Fold::Same ? 0 : rc::Across(cfg_.anchor, cfg_.row) ? rc::kRowPillW : look_.size.w;
     }
     // The folded shape the settings ask for, to the painter.
     void FoldShape() {
@@ -1058,15 +1087,28 @@ void App::Stop() {
             Wh_Log(L"stop: %ls failed", what);
         }
     };
-    step(L"link", [&] { link_.Stop(); });
+    if (hwnd_) {
+        g_window = nullptr;
+        for (UINT_PTR timer :
+             {kTickTimer, kLeaveTimer, kRegionTimer, kMorphTimer, kEdgeTimer, kPageTimer, kReaderTimer, kFadeTimer})
+            KillTimer(hwnd_, timer);
+    }
+    if (frameTimer_) CancelWaitableTimer(frameTimer_);
+    step(L"link", [&] {
+        if (link_.Stop()) return;
+        Wh_Log(L"the thread of the line to Bloom did not end: the DLL stays");
+        bloom::HoldForGood();
+    });
     step(L"readers", [&] { StopReaders(); });
     MSG msg;
-    while (hwnd_ && PeekMessageW(&msg, hwnd_, kSnapshotMsg, kSnapshotMsg, PM_REMOVE))
-        delete reinterpret_cast<std::shared_ptr<const si::Snapshot>*>(msg.lParam);
     while (hwnd_ && PeekMessageW(&msg, hwnd_, kLinkMsg, kLinkMsg, PM_REMOVE))
         delete reinterpret_cast<std::string*>(msg.lParam);
-    step(L"cards", [&] { slots_.clear(); });
-    step(L"dew", [&] { LeaveDew(); });
+    step(L"cards", [&] {
+        if (beating_) beat_.StopAnimation(L"Angle");
+        if (rootVisual_) rootVisual_.Children().RemoveAll();
+    });
+    slots_.clear();
+    step(L"under", [&] { LeaveUnder(); });
     step(L"composition", [&] {
         rootVisual_ = nullptr;
         moves_ = nullptr;
@@ -1087,7 +1129,6 @@ void App::Stop() {
     }
     edit_ = nullptr;
     if (hwnd_) {
-        g_window = nullptr;
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
@@ -1110,54 +1151,119 @@ void App::Stop() {
 
 // ---- look --------------------------------------------------------------------------------------------------
 
+// Settle a picture and its hit tests together when motion stops. The clocks and the wait for an answer stay as they
+// are.
+void App::ReadMotion() {
+    bool move = Animations(), fade = move || bloom::Fades();
+    if (motion_ == move && fades_ == fade) return;
+    motion_ = move;
+    fades_ = fade;
+    if (!move) {
+        KillTimer(hwnd_, kMorphTimer);
+        KillTimer(hwnd_, kRegionTimer);
+    }
+    for (auto& slot : slots_) {
+        Slot& s = *slot;
+        if (s.gone || !s.placed) continue;
+        s.key.clear();
+        s.root.ImplicitAnimations(move ? moves_ : wuc::ImplicitAnimationCollection{nullptr});
+        if (!move) {
+            s.root.StopAnimation(L"Offset");
+            s.root.Offset({s.stage.place.to[0], s.stage.place.to[1], 0});
+            s.stage.place.Set(s.stage.place.to, Tick());
+            s.clipTo = {};  // Layout sets the clip and its stage to the same final shape
+            s.openAt = s.foldAt = s.foldStart = s.sizeAt = s.sayAt = 0;
+            s.titleAt = s.rowsAt = s.buttonsAt = s.dotAt = s.checkAt = 0;
+            s.animating = false;
+            Spin(s, false);
+            Shine(s);
+        }
+        if (!fade) {
+            s.root.StopAnimation(L"Opacity");
+            s.root.Opacity(1);
+            s.stage.fade.Set({1}, Tick());
+        }
+    }
+    if (!move && gliding_) SetRegion(false);
+}
+
 void App::ReadLook(bool force) {
     FILETIME t = FileTime(BloomSettingsPath());
-    if (!force && SameTime(t, bloomSeen_)) return;
-    bloomSeen_ = t;
-    BloomPrefs b = ReadBloom();
+    bool changed = !SameTime(t, bloomSeen_);
+    if (force || changed) {
+        if (auto read = ReadBloom()) {
+            bloom_ = *read;
+            bloomSeen_ = t;
+            bloom::SetAnimation(bloom_.animation);
+        } else {
+            changed = false;  // the next tick reads it again
+        }
+    }
+    ReadMotion();  // Windows' setting and energy saver can change without a write by Bloom
+    if (!force && !changed) return;
+    const bloom::Prefs& b = bloom_;
     bool light = cfg_.theme == ThemeChoice::Light || (cfg_.theme == ThemeChoice::System && SystemLight());
     // Glass as Bloom's own windows are (Theme.Acrylic): 유리 효과 on, Windows' transparency on, Windows 11 22H2 on.
-    bool glass = backdrop_ && b.transparency && SystemTransparency() && WindowsBuild() >= 22621;
-    if (glass) Frost(rc::glass::FrostFor(light, b.glassTransparency, b.dew));
-    // Without the luminosity layer only a thin see-through keeps the text on any window behind.
-    int see = !glass ? -1 : plainGlass_ ? std::min(b.glassTransparency, 13) : b.glassTransparency;
-    uint32_t accent = light ? b.accent.light : b.accent.dark;
-    rc::Palette p = b.dew ? rc::MakeDewPalette(light, accent, b.accent.light, see, !plainGlass_) : rc::MakePalette(light, accent, see);
-    if (!force && glass == glass_ && memcmp(&p, &look_, sizeof(p)) == 0) return;
-    bool restyled = p.dew != look_.dew;
-    look_ = p;
+    bool glass = backdrop_ && b.glass && SystemTransparency() && WindowsBuild() >= 22621;
+    rc::LookKey key{cfg_.style,         light,   light ? b.accent.light : b.accent.dark,
+                    glass ? b.see : -1, b.cards, !plainGlass_};
+    if (!force && key == look_.key) return;
+    bool restyled = key.style != look_.key.style;
+    look_ = rc::MakePalette(key);
+    if (glass) {
+        Frost(look_.look.frost);
+        if (key.held && plainGlass_) {
+            key.held = false;
+            look_ = rc::MakePalette(key);
+        }
+    }
     glass_ = glass;
     lookId_++;
-    if (p.dew && !chrome_ && !dewFailed_) EnterDew();
-    else if (!p.dew && chrome_) LeaveDew();
-    // In 이슬 the glass is under the cards' window (chrome_), not in it.
+    FitWidth();
+    if (!chrome_ && !underFailed_) EnterUnder();
+    // The glass is under the cards' window (chrome_), else in it.
     auto brush = GlassBrush();
     for (auto& s : slots_)
         if (s->glass) {
             s->glass.Brush(brush);
+            s->glass.Opacity(look_.look.haze);
             s->glass.IsVisible(glass_ && !chrome_);
         }
-    if (chrome_) chrome_->Paint(rc::dew::For(light), glass_ ? brush : nullptr);
+    if (chrome_) chrome_->Paint(look_.look, glass_ ? brush : nullptr);
+    if (edit_) InvalidateRect(edit_, nullptr, TRUE);  // its colours (EditColors)
     if (restyled) {
-        // A card's corner is the style's: every clip is set again at the next layout, the region now (after a glide
-        // under way).
-        for (auto& s : slots_) s->clipTo = {};
+        // A card's size, its corner and its words' size are the theme's: every clip is set anew at the next layout,
+        // the region covering what a card was and is on its way there, and the region now (after a glide under way).
+        for (auto& s : slots_) {
+            s->clipTo = {};
+            s->rescaled = true;
+        }
+        editScale_ = 0;
+        Refit();
         if (hwnd_) SettleRegion();
     }
 }
 
-// The glass brush for the theme, the see-through and the style, made again only when one of them changes. If
-// composition can't run the effect, the glass stays the plain backdrop from then on.
-void App::Frost(const rc::glass::Frost& frost) {
+// An open card as wide as its theme has it, or as the work area lets it be.
+void App::FitWidth() {
+    float w = rc::MeasuresOf(look_.look).w;
+    if (area_.w > 0) w = std::max(std::min(w, area_.w - 2 * Margin()), rc::kPillMinW);
+    look_.size.w = w;
+    FoldShape();
+}
+
+// The glass brush, made again only when the frost changes. If composition can't run the effect, the glass stays the
+// plain backdrop from then on.
+void App::Frost(const bloom::Frost& frost) {
     if (plainGlass_ || (frost_ && frostFor_ == frost)) return;
     try {
         if (TestMode() && Env(L"RUN_CARD_GLASS") == L"plain") winrt::throw_hresult(E_NOTIMPL);
-        frost_ = rc::glass::Make(comp_, backdrop_, frost);
+        frost_ = bloom::frost::MakeBrush(comp_, backdrop_, frost);
         frostFor_ = frost;
     } catch (...) {
         frost_ = nullptr;
         plainGlass_ = true;
-        Wh_Log(L"no luminosity layer (0x%08X): plain glass, see-through at most 13", unsigned(winrt::to_hresult()));
+        Wh_Log(L"no frost on the glass (0x%08X): plain glass, the cards nearly solid", unsigned(winrt::to_hresult()));
     }
 }
 
@@ -1166,13 +1272,12 @@ wuc::CompositionBrush App::GlassBrush() const {
     return backdrop_;
 }
 
-// 이슬 begins: the window under the cards', its glass (rc::glass::Chrome), and a part of it for every card there is.
-// The cards' window becomes that window's owned window, so Windows keeps it above the glass whatever else moves.
-// False when it can't be made (logged, and not tried again): the cards are 이슬's all the same, without what lies
-// past their picture.
-bool App::EnterDew() {
+// The window under the cards' with what lies past their pictures (rc::glass::Chrome), and a part of it for every card
+// there is. The cards' window becomes that window's owned window, so Windows keeps it above whatever else moves. If it
+// can't be made (logged, and not tried again), the cards show without shadows, the glass in their own window.
+void App::EnterUnder() {
     try {
-        if (TestMode() && Env(L"RUN_CARD_DEW") == L"plain") winrt::throw_hresult(E_NOTIMPL);
+        if (TestMode() && Env(L"RUN_CARD_UNDER") == L"plain") winrt::throw_hresult(E_NOTIMPL);
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = DefWindowProcW;
@@ -1192,23 +1297,20 @@ bool App::EnterDew() {
         chrome_ = std::make_unique<rc::glass::Chrome>(comp_);
         underTarget_.Root(chrome_->Root());
         for (auto& s : slots_)
-            if (s->root) s->dew = chrome_->Add(s->root, s->clip, scale_);
+            if (s->root) s->under = chrome_->Add(s->root, s->clip, scale_);
         // The cards' window above the glass, by Windows' own rule for an owned window.
         SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(under_));
         PlaceUnder();
-        return true;
     } catch (...) {
-        Wh_Log(L"no dew glass (0x%08X): the cards keep their own glass, with no shadow", unsigned(winrt::to_hresult()));
-        LeaveDew();
-        dewFailed_ = true;
-        return false;
+        Wh_Log(L"no window under the cards (0x%08X): their own glass, no shadows", unsigned(winrt::to_hresult()));
+        LeaveUnder();
+        underFailed_ = true;
     }
 }
 
-// 이슬 ends (the default style again, or the mod stops): the cards' window on its own as before, the glass and its
-// window gone.
-void App::LeaveDew() {
-    for (auto& s : slots_) s->dew.reset();
+// The cards' window on its own again, the one under it gone.
+void App::LeaveUnder() {
+    for (auto& s : slots_) s->under.reset();
     chrome_.reset();
     if (underTarget_) underTarget_.Root(nullptr);
     underTarget_ = nullptr;
@@ -1219,23 +1321,23 @@ void App::LeaveDew() {
     under_ = nullptr;
 }
 
-// A card's part of 이슬's glass, made (again). If it can't be, 이슬's glass ends for every card (as EnterDew failing)
-// and the cards' own glass shows again.
-void App::DewPiece(Slot& s) {
+// A card's part of the window under it, made (again). If it can't be, that window ends for every card (as EnterUnder
+// failing) and the cards' own glass shows.
+void App::UnderPiece(Slot& s) {
     if (!chrome_ || !s.root) return;
     try {
-        s.dew = chrome_->Add(s.root, s.clip, scale_);
+        s.under = chrome_->Add(s.root, s.clip, scale_);
     } catch (...) {
-        Wh_Log(L"no dew glass for a card (0x%08X): the cards keep their own glass", unsigned(winrt::to_hresult()));
-        LeaveDew();
-        dewFailed_ = true;
+        Wh_Log(L"no shadows for a card (0x%08X): the cards keep their own glass", unsigned(winrt::to_hresult()));
+        LeaveUnder();
+        underFailed_ = true;
         if (s.glass) s.glass.IsVisible(glass_);  // (a card being made is not among them yet)
         for (auto& k : slots_)
             if (k->glass) k->glass.IsVisible(glass_);
     }
 }
 
-// The glass's window where the cards' window is, right under it, shown as it is.
+// The window under the cards' where theirs is, right under it, shown as it is.
 void App::PlaceUnder() {
     if (!under_) return;
     RECT r{};
@@ -1253,6 +1355,16 @@ void App::StartReaders() {
         f.dir = dirs[i];
         StartReader(f, i);
         folders_.push_back(std::move(f));
+    }
+    if (!TestMode() && Env(L"RUN_CARD_ROOT").empty()) {
+        const size_t index = folders_.size();
+        Folder& f = folders_.emplace_back();
+        f.records = std::make_unique<rc::records::Reader>();
+        if (!f.records->Start([hwnd = hwnd_, index](std::shared_ptr<const si::Snapshot> s) {
+                auto* box = new std::shared_ptr<const si::Snapshot>(std::move(s));
+                if (!PostMessageW(hwnd, kSnapshotMsg, index, reinterpret_cast<LPARAM>(box))) delete box;
+            }))
+            Wh_Log(L"session reader not started");
     }
 }
 
@@ -1283,18 +1395,31 @@ void App::RestartReaders() {
 }
 
 void App::StopReaders() {
-    for (auto& f : folders_)
+    for (auto& f : folders_) {
+        if (f.records) f.records->Stop();
         if (f.reader) f.reader->Stop();
+    }
+    // A rescan can give a different folder the same index. Drain after the last producer has stopped.
+    MSG msg;
+    while (hwnd_ && PeekMessageW(&msg, hwnd_, kSnapshotMsg, kSnapshotMsg, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage(int(msg.wParam));
+            break;
+        }
+        delete reinterpret_cast<std::shared_ptr<const si::Snapshot>*>(msg.lParam);
+    }
     folders_.clear();
 }
 
 void App::ReadStatus() {
     for (auto& f : folders_) {
+        if (f.records) continue;
         std::wstring dir = f.dir + L"\\sessions";
         std::map<std::wstring, Status> next;
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileExW((dir + L"\\*.json").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
         if (h != INVALID_HANDLE_VALUE) {
+            si::store::Listing listing(h, FindClose);
             do {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
                 std::wstring name = fd.cFileName;
@@ -1306,7 +1431,6 @@ void App::ReadStatus() {
                     next[name] = *s;
                 }
             } while (FindNextFileW(h, &fd));
-            FindClose(h);
         }
         for (auto& [name, s] : next) {
             s.alive = StillRunning(s.pid, s.procStart);
@@ -1350,11 +1474,13 @@ void App::Place() {
     room_ = area_;
     SetWindowPos(hwnd_, HWND_TOPMOST, work_.left, work_.top, w, h, SWP_NOACTIVATE);
     PlaceUnder();
+    FitWidth();
+    Refit();
     if (rescaled)
         for (auto& s : slots_) {
             s->key.clear();
             s->clipTo = {};  // the clip is in pixels: set again at the next layout
-            DewPiece(*s);    // ... and so are its lines and shadows in 이슬
+            UnderPiece(*s);  // ... and so are its shadows
             // Where the card is on the screen, in the new units: the place it glides from (Layout, Covered).
             float k = scaleWas / scale_;
             s->box = {s->box.x * k, s->box.y * k, s->box.w * k, s->box.h * k};
@@ -1387,10 +1513,14 @@ bool App::Shows(const std::string& session,
                 const std::string& phase,
                 double pid,
                 double since,
-                const std::string& request) {
+                const std::string& request,
+                const std::string& company) {
     if (session.empty() || pid < 0) return false;
     const Slot* s = Find(CardFor(session));
     if (!Presented(s)) return false;
+    if (s->card.id == session &&
+        (s->card.company != company || (!s->card.statusFiles && std::abs(since - double(s->card.turnStart)) > 1000)))
+        return false;
     if (pid > 0) {
         const Status* st = StatusOf(session);
         if (!st || st->pid != pid || !st->alive || !st->interactive) return false;
@@ -1429,7 +1559,7 @@ std::string App::CardFor(const std::string& session) const {
     return rc::CardFor(session, kin_, ids_);
 }
 
-// The line over a sub-session's request or question on its parent's card: "하위 · <its thread's title>".
+// The line over a sub-session's request or question on its parent's card: "하위, <its thread's title>".
 std::wstring App::SubWho(const std::string& session) const {
     std::wstring title;
     for (auto& [parent, k] : kin_)
@@ -1439,7 +1569,7 @@ std::wstring App::SubWho(const std::string& session) const {
         if (f.snap && title.empty())
             for (const si::SessionView& v : f.snap->sessions)
                 if (v.id == session) title = v.title.empty() ? v.project : v.title;
-    return rc::Tr(g_korean, L"하위", L"subtask") + (title.empty() ? L"" : L" \x00B7 " + title);
+    return rc::Tr(g_korean, L"하위", L"subtask") + (title.empty() ? L"" : L", " + title);
 }
 
 void App::Update() {
@@ -1487,7 +1617,7 @@ void App::Update() {
             rc::Card c = rc::CardOf(v, ko, rc::Ms(now), st ? StartedMs(*st) : 0);
             // Its subagents and background commands end with its Claude Code (gone, or no session file and nothing
             // written for minutes).
-            if ((st && !st->alive) || (!st && now - double(v.lastActivity) > kOrphanMs)) {
+            if (v.statusFiles && ((st && !st->alive) || (!st && now - double(v.lastActivity) > kOrphanMs))) {
                 c.agentsRunning = 0;
                 c.tasksRunning = 0;
             }
@@ -1496,7 +1626,7 @@ void App::Update() {
                 c.phase = rc::Phase::Stopped;
                 c.turnEnd = v.lastActivity;
             }
-            if (!c.turnEnd && !st && now - double(v.lastActivity) > kOrphanMs) {
+            if (v.statusFiles && !c.turnEnd && !st && now - double(v.lastActivity) > kOrphanMs) {
                 // No session file (gone with its Claude Code) and nothing written for minutes: a turn left open by
                 // a Claude Code that was killed; it ended at its last line.
                 c.phase = rc::Phase::Stopped;
@@ -1530,7 +1660,7 @@ void App::Update() {
             }
             Slot* slot = Find(v.id);
             if (slot && rc::SubsAtWork(c) > 0) slot->kidsAt = now;
-            // A sub with no transcript here (Codex, Gemini) leaves no step that ends: the time its card last saw subs at
+            // A sub with no transcript here leaves no step that ends: the time its card last saw subs at
             // work in this turn counts as when they ended (the clock, the time the card says it all took).
             if (slot && c.turnEnd && slot->kidsAt >= double(c.turnStart))
                 c.subsEnd = std::max(c.subsEnd, rc::Ms(slot->kidsAt));
@@ -1543,7 +1673,7 @@ void App::Update() {
             kinFor.push_back(v.id);
             // A new card waits a moment for Bloom to say whether the session is a sub-session (then it gets none); a
             // terminal's Claude Code is no T3 Code thread, and is not asked (below).
-            if (!slot && link_.Up() && kinHeard_ && !kin_.count(v.id) && !(st && st->cli)) {
+            if (!slot && link_.Up() && (kinHeard_ || !v.statusFiles) && !kin_.count(v.id) && !(st && st->cli)) {
                 auto asked = kinAsked_.find(v.id);
                 if (asked == kinAsked_.end() || tick - asked->second < kKinWaitMs) waiting.insert(v.id);
             }
@@ -1558,26 +1688,33 @@ void App::Update() {
             if (id.empty() || !ids.count(id)) continue;
             if (const Status* st = StatusOf(id); st && st->cli) continue;
             auto at = kinAsked_.find(id);
-            if (at != kinAsked_.end() && tick - at->second < kKinEveryMs) continue;
+            auto k = kin_.find(id);
+            bool lone = k != kin_.end() && !k->second.parent.empty() && k->second.kids.empty();
+            if (at != kinAsked_.end() && tick - at->second < (lone ? kKinLoneMs : kKinEveryMs)) continue;
             if (link_.Send(rc::SessionLine("kin", id))) kinAsked_[id] = tick;
         }
     for (const std::string& id : waiting) seen.erase(id);
     waiting_ = waiting.size();
+    // A session keeps the number it came with for as long as it is worth a card, with a card or without: the ones left
+    // out below are then the same at every update. (Counted as new each time, one left out would push another out, and
+    // that one the next: cards coming and going without end, each asking Bloom for its `can` and `kin` anew.)
+    for (auto it = arrived_.begin(); it != arrived_.end();)
+        it = seen.count(it->first) ? std::next(it) : arrived_.erase(it);
+    for (auto& [id, sn] : seen)
+        if (arrived_.try_emplace(id, arrivals_ + 1).second) arrivals_++;
     // At most kMaxCards, kept here only (a card faded later while its session stayed here would come back in a new
-    // slot on the next update): past that the oldest that are over go first, then the oldest, one not shown yet being
-    // the newest.
+    // slot on the next update): past that the ones that are over go first, then those at work, those waiting for an
+    // answer last; the oldest first among each.
     while (seen.size() > size_t(kMaxCards)) {
-        auto age = [&](const std::string& id) {
-            Slot* s = Find(id);
-            return s ? s->order : UINT64_MAX;
-        };
-        auto over = [](const Seen& sn) {
-            return sn.card.phase == rc::Phase::Done || sn.card.phase == rc::Phase::Stopped;
+        auto rank = [&](const std::string& id, const Seen& sn) {
+            rc::Phase p = sn.card.phase;
+            if (asks_.count(id) || p == rc::Phase::Ask) return 2;
+            return p == rc::Phase::Done || p == rc::Phase::Stopped ? 0 : 1;
         };
         auto drop = seen.begin();
         for (auto it = std::next(seen.begin()); it != seen.end(); ++it) {
-            bool a = over(it->second), b = over(drop->second);
-            if (a != b ? a : age(it->first) < age(drop->first)) drop = it;
+            int a = rank(it->first, it->second), b = rank(drop->first, drop->second);
+            if (a != b ? a < b : arrived_[it->first] < arrived_[drop->first]) drop = it;
         }
         seen.erase(drop);
     }
@@ -1598,7 +1735,7 @@ void App::Update() {
         if (!s) {
             auto made = std::make_unique<Slot>();
             made->id = id;
-            made->order = ++arrivals_;
+            made->order = arrived_[id];
             made->madeAt = tick;
             s = made.get();
             MakeVisuals(*s);
@@ -1629,6 +1766,7 @@ void App::Update() {
         // (Bloom's `can` says so); others (the SDK, an editor's panel) read no console, and nothing outside them can
         // stop a turn.
         const Status* st = StatusOf(id);
+        next.openable |= link_.Up() && (s->canSay || s->canStop);
         next.stoppable = link_.Up() && ((st && st->cli && st->alive) || s->canStop);
         next.stopping = s->stopAt && tick - s->stopAt < kStopWaitMs;
         // 보내기: Bloom is asked whether the session takes words once a connection and turn, and again a few times
@@ -1668,21 +1806,25 @@ void App::Update() {
         s->ask = ask ? std::optional<rc::Ask>(*ask) : std::nullopt;
         s->wantOpen = WantsOpen(*s);
     }
-    slots_.erase(std::remove_if(slots_.begin(), slots_.end(), [&](const std::unique_ptr<Slot>& s) {
-                     return s->gone && !s->root;
-                 }),
-                 slots_.end());
+    Retire();
     Layout();
     Pace();
 }
 
 std::string App::KeyOf(const Slot& s, rc::View view, double now) const {
     const rc::Card& c = s.card;
-    std::string k = std::to_string(int(view)) + "|" + std::to_string(int(c.phase)) + "|" + std::to_string(lookId_) + "|" +
-                    std::to_string(scale_) + std::to_string(int(PillW())) + "|" + std::to_string(c.filesChanged) + "|" + std::to_string(c.asking) + std::to_string(c.stoppable) +
-                    std::to_string(c.stopping) + "|" +
-                    Narrow(c.model) + "|" + std::to_string(int(s.ptr.hover)) + "," + std::to_string(s.ptr.q) + "," +
+    std::string k = std::to_string(int(view)) + "|" + std::to_string(int(c.phase)) + "|" + std::to_string(lookId_) +
+                    "|" + std::to_string(scale_) + std::to_string(int(PillW())) + "," +
+                    std::to_string(int(look_.size.w)) + "|" + std::to_string(c.filesChanged) + "|" +
+                    std::to_string(c.asking) + std::to_string(c.stoppable) + std::to_string(c.stopping) + "|" +
+                    Narrow(c.model) + "|" + Narrow(c.title) + "|" + Narrow(c.project) + "|" + std::to_string(s.ptr.on) +
+                    std::to_string(int(s.ptr.hover)) + "," + std::to_string(s.ptr.q) + "," +
                     std::to_string(s.ptr.choice);
+    k += "|" + c.company + std::to_string(c.openable) + std::to_string(c.failed);
+    if (c.context)
+        k += "|" + std::to_string(*c.context);
+    else if (c.contextTokens)
+        k += "|" + std::to_string(c.contextTokens);
     k += "|say" + std::to_string(c.canSay) + std::to_string(c.composing) + std::to_string(c.focused) + std::to_string(c.typed) +
          std::to_string(c.noteBad) + Narrow(c.draft) + "|" + Narrow(c.note);
     for (const rc::Step& st : c.steps)
@@ -1698,7 +1840,8 @@ std::string App::KeyOf(const Slot& s, rc::View view, double now) const {
         k += "|e" + std::to_string(std::max(*c.turnEnd, c.subsEnd));
     auto a = asks_.find(s.id);
     if (a != asks_.end()) {
-        k += "|ask" + a->second.id + Narrow(a->second.sub) + "|p" + std::to_string(a->second.page);
+        k += "|ask" + std::to_string(a->second.number) + "," + a->second.id + Narrow(a->second.sub) + "|p" +
+             std::to_string(a->second.page);
         for (auto& p : a->second.picks)
             for (int i : p) k += "," + std::to_string(i);
     }
@@ -1752,7 +1895,9 @@ void App::Layout() {
         Slot& s = *list[i];
         rc::Box b = boxes[i];
         bool morphing = false;  // its clip is being animated from this layout on
-        if (s.wantOpen != s.open) {
+        if (!motion_) {
+            s.open = s.wantOpen;
+        } else if (s.wantOpen != s.open) {
             morphing = s.placed;
             rc::Size from{s.box.w, s.box.h}, to{b.w, b.h};
             if (s.wantOpen) {
@@ -1789,7 +1934,7 @@ void App::Layout() {
         bool resized = s.placed && !morphing && (s.open || s.foldAt <= tick) && (b.w != s.clipTo.w || b.h != s.clipTo.h);
         if (resized) {
             float r = s.open ? rc::CardRadius(look_) : rc::kPillH / 2;
-            if (s.clipTo.w > 0 && !hidden_) {
+            if (motion_ && s.clipTo.w > 0 && !hidden_) {
                 if (!s.open) {
                     s.wasW = s.clipTo.w;
                     s.sizeAt = tick;
@@ -1801,6 +1946,7 @@ void App::Layout() {
                 s.clip.StopAnimation(L"CornerRadius");
                 s.clip.Size({b.w * scale_, b.h * scale_});
                 s.clip.CornerRadius({r * scale_, r * scale_});
+                s.stage.shape.Set({b.w * scale_, b.h * scale_, r * scale_}, Tick());
                 s.clipTo = {b.w, b.h};
             }
         }
@@ -1824,24 +1970,36 @@ void App::Layout() {
         wfn::float3 at{std::round(b.x * scale_), std::round(b.y * scale_), 0};
         if (!s.placed) {
             s.root.Offset(at);
-            s.root.ImplicitAnimations(moves_);
+            if (motion_) s.root.ImplicitAnimations(moves_);
             s.clip.Size({b.w * scale_, b.h * scale_});
             s.clipTo = {b.w, b.h};
             float r = (s.open ? rc::CardRadius(look_) : rc::kPillH / 2) * scale_;
             s.clip.CornerRadius({r, r});
-            auto in = comp_.CreateScalarKeyFrameAnimation();
-            in.InsertKeyFrame(0, 0);
-            in.InsertKeyFrame(1, 1);
-            in.Duration(std::chrono::milliseconds(kFadeMs));
+            s.stage.place.Set({at.x, at.y}, Tick());
+            s.stage.shape.Set({b.w * scale_, b.h * scale_, r}, Tick());
             s.root.Opacity(1);
-            s.root.StartAnimation(L"Opacity", in);
+            if (fades_) {
+                s.stage.fade.Go({1}, Tick(), kFadeMs);
+                auto in = comp_.CreateScalarKeyFrameAnimation();
+                in.InsertKeyFrame(0, 0);
+                in.InsertKeyFrame(1, 1, comp_.CreateLinearEasingFunction());
+                in.Duration(std::chrono::milliseconds(kFadeMs));
+                s.root.StartAnimation(L"Opacity", in);
+            } else {
+                s.stage.fade.Set({1}, Tick());
+            }
             s.placed = true;
-        } else {
+        } else if (s.stage.place.to != std::array{at.x, at.y}) {
+            // Only a new place: set again, the same one would start the glide over.
             s.root.Offset(at);
+            if (motion_)
+                s.stage.place.Go({at.x, at.y}, Tick(), kMorphMs);
+            else
+                s.stage.place.Set({at.x, at.y}, Tick());
         }
         Spin(s, s.card.phase == rc::Phase::Work && !hidden_);
     }
-    if (moved) SetRegion(true);
+    if (moved) SetRegion(motion_);
     ArmFrames();
     PlaceEdit();
     if (!asks_.empty()) ReturnUnshown();
@@ -1857,10 +2015,11 @@ void App::MakeVisuals(Slot& s) {
     if (backdrop_) {
         s.glass = comp_.CreateSpriteVisual();
         s.glass.Brush(GlassBrush());
+        s.glass.Opacity(look_.look.haze);
         s.glass.IsVisible(glass_ && !chrome_);
         s.root.Children().InsertAtBottom(s.glass);
     }
-    DewPiece(s);
+    UnderPiece(s);
     s.sprite = comp_.CreateSpriteVisual();
     auto brush = comp_.CreateSurfaceBrush(s.surf);
     brush.Stretch(wuc::CompositionStretch::None);
@@ -1876,7 +2035,7 @@ void App::MakeVisuals(Slot& s) {
     s.shineWords.HorizontalAlignmentRatio(0);
     s.shineWords.VerticalAlignmentRatio(0);
     s.band = comp_.CreateLinearGradientBrush();
-    s.band.MappingMode(wuc::CompositionMappingMode::Absolute);
+    s.band.MappingMode(wuc::CompositionMappingMode::Relative);
     s.band.StartPoint({0, 0});
     s.band.EndPoint({1, 0});
     for (auto [at, alpha] : {std::pair{0.0f, 0}, std::pair{0.357f, 255}, std::pair{0.643f, 255}, std::pair{1.0f, 0}})
@@ -1930,37 +2089,41 @@ void App::Draw(Slot& s, rc::View view, const rc::Size* measured, double at) {
     dc->SetTransform(D2D1::Matrix3x2F::Translation(float(offset.x), float(offset.y)));
     dc->Clear(&clear);
     dc->SetTransform(D2D1::Matrix3x2F::Scale(scale_, scale_) * D2D1::Matrix3x2F::Translation(float(offset.x), float(offset.y)));
-    bool painted = false;
+    HRESULT drew = S_OK;
+    rc::Laid laid;
     try {
         rc::Motion m = MotionOf(s, tick);
         // The body's height: the size at rest, unless rows or 보내기's row are on their way (only those move it).
         float bodyH = view == rc::View::Card && m.rows >= 1 && m.say >= 1 ? L.h : -1;
-        s.laid = painter_->Run(dc.get(), s.card, ask, view, look_, rc::Ms(now), s.ptr, g_korean, false, &m, bodyH);
-        painted = true;
+        laid = painter_->Run(dc.get(), s.card, ask, view, look_, rc::Ms(now), s.ptr, g_korean, !motion_, &m, bodyH);
     } catch (...) {
-        Wh_Log(L"paint failed");
+        drew = DrawError();
+        Wh_Log(L"paint failed: %08X", unsigned(drew));
     }
     hr = sdi->EndDraw();
-    if (DeviceLost(hr)) {
+    if (DeviceLost(hr) || DeviceLost(drew)) {
         // Recover cleared every key: leave this one empty too so the card is drawn again on the new surface.
         Recover();
         return;
     }
-    if (FAILED(hr) || !painted) return;
+    if (FAILED(hr) || FAILED(drew)) return;
+    rc::Stamp(laid, s.laid, Tick());
+    s.laid = std::move(laid);
     s.drawn = view;
     s.sprite.Size({float(w), float(h)});
     if (s.glass) s.glass.Size({float(w), float(h)});  // the clip gives it the card's shape
     s.ring.Size({float(w), float(h)});
     s.ringGeom.Center({s.laid.markAt.x * scale_, s.laid.markAt.y * scale_});
-    s.ringGeom.Radius({rc::kRingR * scale_, rc::kRingR * scale_});
+    s.ringGeom.Radius({s.laid.ring * scale_, s.laid.ring * scale_});
     s.ring.CenterPoint({s.laid.markAt.x * scale_, s.laid.markAt.y * scale_, 0});
-    s.ringBrush.Color(WinColor(look_.text));
+    s.ringBrush.Color(WinColor(look_.mark));
     s.ring.Shapes().GetAt(0).as<wuc::CompositionSpriteShape>().StrokeThickness(rc::kRingW * scale_);
-    Shine(s);
+    if (!Shine(s)) return;
     s.key = KeyOf(s, view, now);
 }
 
 void App::Spin(Slot& s, bool on) {
+    on = on && motion_;
     if (on == s.spinning) return;
     s.spinning = on;
     s.ring.IsVisible(on);
@@ -1990,26 +2153,33 @@ void App::Spin(Slot& s, bool on) {
 }
 
 // The light over a working headline (rc::Laid::shine, drawn in its resting tone): its words drawn bright in a surface
-// of their own, shown through a band that sweeps across them. Composition sweeps it; nothing is drawn meanwhile, and
-// the sweep stops whenever the light is not shown.
-void App::Shine(Slot& s) {
-    bool on = s.shine && s.laid.shine && !hidden_ && !s.gone;
-    if (!on) {
+// of their own, shown through a band that sweeps across them. A single finite animation per turn, in fractions of
+// the words' width: a new title or a pill opening changes the mask, not the clock. False on device loss (Recover).
+bool App::Shine(Slot& s) {
+    if (!s.shine) return true;
+    bool working = motion_ && !hidden_ && !s.gone && s.card.phase == rc::Phase::Work;
+    if (!working && s.shineUntil > 0) {
+        s.band.StopAnimation(L"StartPoint");
+        s.band.StopAnimation(L"EndPoint");
+        s.shineUntil = -1;
+    }
+    if (!working || !s.laid.shine || (s.shineUntil != 0 && Tick() >= s.shineUntil)) {
         if (s.shining) {
             s.shine.IsVisible(false);
-            s.band.StopAnimation(L"Offset");
             s.shining = false;
         }
-        return;
+        return true;
     }
     const D2D1_RECT_F& r = s.laid.title;
     float x = r.left * scale_, y = r.top * scale_, fx = std::floor(x), fy = std::floor(y);
     float ww = r.right - r.left, hh = r.bottom - r.top;
     int w = std::max(1, int(std::ceil(ww * scale_ + x - fx))), h = std::max(1, int(std::ceil(hh * scale_ + y - fy)));
     std::string key = Narrow(s.laid.titleText) + "|" + std::to_string(w) + "x" + std::to_string(h) + "|" +
-                      std::to_string(x) + "," + std::to_string(y) + "|" + std::to_string(lookId_);
-    if (key == s.shineKey && s.shining) return;
+                      std::to_string(x) + "," + std::to_string(y) + "|" + std::to_string(s.laid.titleSize) + "|" +
+                      std::to_string(lookId_);
+    if (key == s.shineKey && s.shining) return true;
     if (key != s.shineKey) {
+        s.shineKey.clear();
         auto size = s.shineSurf.SizeInt32();
         if (size.Width != w || size.Height != h) s.shineSurf.Resize({w, h});
         auto sdi = s.shineSurf.as<interop::ICompositionDrawingSurfaceInterop>();
@@ -2017,8 +2187,9 @@ void App::Shine(Slot& s) {
         POINT offset{};
         HRESULT hr = sdi->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), dc.put_void(), &offset);
         if (FAILED(hr)) {
-            if (DeviceLost(hr)) Recover();
-            return;
+            if (!DeviceLost(hr)) return true;
+            Recover();
+            return false;
         }
         dc->SetDpi(96, 96);
         D2D1_COLOR_F clear{};
@@ -2027,40 +2198,58 @@ void App::Shine(Slot& s) {
         // The words where the card's picture has them: at the same fraction of a pixel.
         dc->SetTransform(D2D1::Matrix3x2F::Scale(scale_, scale_) *
                          D2D1::Matrix3x2F::Translation(float(offset.x) + x - fx, float(offset.y) + y - fy));
+        HRESULT drew = S_OK;
         try {
-            painter_->Words(dc.get(), look_, s.laid.titleText, ww, hh, look_.text);
+            painter_->Words(dc.get(), look_, s.laid, look_.look.text);
         } catch (...) {
-            Wh_Log(L"shine failed");
+            drew = DrawError();
+            Wh_Log(L"shine failed: %08X", unsigned(drew));
         }
         hr = sdi->EndDraw();
-        if (DeviceLost(hr)) {
+        if (DeviceLost(hr) || DeviceLost(drew)) {
             Recover();
-            return;
+            return false;
         }
+        if (FAILED(hr) || FAILED(drew)) return true;
         s.shineKey = key;
         s.shine.Size({float(w), float(h)});
         s.shine.Offset({fx, fy, 0});
     }
-    // The band, 0.8 of the words wide, crosses them in three quarters of a sweep and is away for the rest.
-    float band = std::max(48.0f, 0.8f * float(w));
-    s.band.EndPoint({band, 0});
-    auto linear = comp_.CreateLinearEasingFunction();
-    auto sweep = comp_.CreateVector2KeyFrameAnimation();
-    sweep.InsertKeyFrame(0, {-band, 0}, linear);
-    sweep.InsertKeyFrame(0.75f, {float(w), 0}, linear);
-    sweep.InsertKeyFrame(1, {float(w), 0}, linear);
-    sweep.Duration(std::chrono::milliseconds(int64_t(rc::kShineMs)));
-    sweep.IterationBehavior(wuc::AnimationIterationBehavior::Forever);
-    s.band.StartAnimation(L"Offset", sweep);
+    if (!s.shineUntil) {
+        // The band crosses in three quarters of a sweep, then rests clear of the words.
+        auto linear = comp_.CreateLinearEasingFunction();
+        auto sweep = [&](PCWSTR point, float offset) {
+            auto animation = comp_.CreateVector2KeyFrameAnimation();
+            animation.InsertKeyFrame(0, {offset - 0.8f, 0}, linear);
+            animation.InsertKeyFrame(0.75f, {offset + 1, 0}, linear);
+            animation.InsertKeyFrame(1, {offset + 1, 0}, linear);
+            animation.Duration(std::chrono::milliseconds(int64_t(rc::kShineMs)));
+            animation.IterationCount(kSweeps);
+            s.band.StartAnimation(point, animation);
+        };
+        sweep(L"StartPoint", 0);
+        sweep(L"EndPoint", 0.8f);
+        s.shineUntil = Tick() + kSweeps * rc::kShineMs;
+    }
     s.shine.IsVisible(true);
     s.shining = true;
+    return true;
 }
 
 // What a new state of a card starts moving (rc::Motion), each change from the card as it was until now. A running
 // step whose words only count on ("Reading 3 files", 4 files) changes its headline in place.
 void App::Changes(Slot& s, const rc::Card& next, const rc::Ask* ask, double now) {
     int intent = std::exchange(s.sayIntent, 0);
-    if (!s.placed || s.gone) return;
+    if (s.card.turnStart != next.turnStart) {
+        if (s.shineUntil > 0) {
+            s.band.StopAnimation(L"StartPoint");
+            s.band.StopAnimation(L"EndPoint");
+        }
+        s.shineUntil = 0;
+        s.shineKey.clear();
+        s.key.clear();
+    }
+    if (!motion_ || !s.placed || s.gone) return;
     const rc::Card& was = s.card;
     const rc::Ask* wasAsk = s.ask ? &*s.ask : nullptr;
     bool moved = false;
@@ -2079,36 +2268,30 @@ void App::Changes(Slot& s, const rc::Card& next, const rc::Ask* ask, double now)
         s.rowsAt = now;
         moved = true;
     }
-    // 보내기 opening the row to type in, or the row closed unsent going back into it: the button's own change (none
-    // with Windows' animation effects off); any other change of the buttons (a send, a question opening the row) the
-    // buttons' cross-blur.
+    // Reply grows into the row to type in and folds back unsent. Other changes use the buttons' cross-blur.
     int wasButtons = rc::Painter::ButtonsOf(was, wasAsk), nextButtons = rc::Painter::ButtonsOf(next, ask);
     constexpr int kTyping = 4, kReply = 8;  // ButtonsOf: the row to type in; 보내기 among the buttons
     bool sayOpens = intent > 0 && (wasButtons & kReply) && nextButtons == kTyping;
     bool sayFolds = intent < 0 && wasButtons == kTyping && (nextButtons & kReply);
     if (sayOpens || sayFolds) {
         s.buttonsAt = 0;
-        if (Animations()) {
-            // Turned back halfway: from where the shape is, the fades going on from where they are (rc::SayTurn).
-            double from = 0;
-            float turn = -1;
-            rc::SayFade turnWas;
-            if (s.sayAt > 0 && s.sayBack != sayFolds && now < s.sayAt + (s.sayBack ? rc::kSayFoldMs : rc::kSayOpenMs)) {
-                float k = float((now - s.sayAt) / (s.sayBack ? rc::kSayFoldMs : rc::kSayOpenMs));
-                rc::SayTurned t = rc::SayTurn(s.sayBack, k, s.sayTurn, s.sayTurnWas);
-                turn = t.k;
-                turnWas = t.was;
-                from = t.k * (sayFolds ? rc::kSayFoldMs : rc::kSayOpenMs);
-            }
-            s.sayTurn = turn;
-            s.sayTurnWas = turnWas;
-            s.sayWas = was;
-            s.sayBack = sayFolds;
-            s.sayAt = now - from;
-            moved = true;
-        } else {
-            s.sayAt = 0;
+        // Turned back halfway: from where the shape is, the fades going on from where they are (rc::SayTurn).
+        double from = 0;
+        float turn = -1;
+        rc::SayFade turnWas;
+        if (s.sayAt > 0 && s.sayBack != sayFolds && now < s.sayAt + (s.sayBack ? rc::kSayFoldMs : rc::kSayOpenMs)) {
+            float k = float((now - s.sayAt) / (s.sayBack ? rc::kSayFoldMs : rc::kSayOpenMs));
+            rc::SayTurned t = rc::SayTurn(s.sayBack, k, s.sayTurn, s.sayTurnWas);
+            turn = t.k;
+            turnWas = t.was;
+            from = t.k * (sayFolds ? rc::kSayFoldMs : rc::kSayOpenMs);
         }
+        s.sayTurn = turn;
+        s.sayTurnWas = turnWas;
+        s.sayWas = was;
+        s.sayBack = sayFolds;
+        s.sayAt = now - from;
+        moved = true;
     } else if (wasButtons != nextButtons) {
         s.sayAt = 0;
         s.buttonsWas = was;
@@ -2150,7 +2333,7 @@ rc::Motion App::MotionOf(const Slot& s, double now) const {
     m.size = k(s.sizeAt, rc::kRowsMs);
     m.wasW = s.wasW;
     m.pillW = s.pillW;
-    m.shine = true;
+    m.shine = motion_ && (s.shineUntil == 0 || now < s.shineUntil);
     return m;
 }
 
@@ -2178,6 +2361,8 @@ void App::AnimateClip(Slot& s, rc::Size from, float fromR, rc::Size to, float to
     radius.InsertKeyFrame(1, {toR * scale_, toR * scale_}, ease);
     radius.Duration(std::chrono::milliseconds(int64_t(ms)));
     s.clip.StartAnimation(L"CornerRadius", radius);
+    s.stage.shape.Go({from.w * scale_, from.h * scale_, fromR * scale_}, {to.w * scale_, to.h * scale_, toR * scale_},
+                     Tick(), ms);
 }
 
 void App::FadeOut(Slot& s) {
@@ -2188,26 +2373,39 @@ void App::FadeOut(Slot& s) {
     s.animating = false;
     Spin(s, false);
     if (s.shine) Shine(s);
-    if (!s.root) return;
+    if (!s.root || !fades_) {
+        s.stage.fade.Set({0}, Tick());
+        return;
+    }
     auto out = comp_.CreateScalarKeyFrameAnimation();
-    out.InsertKeyFrame(1, 0);
+    out.InsertKeyFrame(1, 0, comp_.CreateLinearEasingFunction());
     out.Duration(std::chrono::milliseconds(kFadeMs));
-    auto batch = comp_.CreateScopedBatch(wuc::CompositionBatchTypes::Animation);
+    s.stage.fade.Go({0}, Tick(), kFadeMs);
     s.root.StartAnimation(L"Opacity", out);
-    batch.End();
-    Slot* gone = &s;
-    batch.Completed([this, gone](auto&&, auto&&) {
-        for (auto& k : slots_)
-            if (k.get() == gone) {
-                k->dew.reset();
-                rootVisual_.Children().Remove(k->root);
-                k->root = nullptr;
-            }
-        slots_.erase(std::remove_if(slots_.begin(), slots_.end(),
-                                    [](const std::unique_ptr<Slot>& k) { return k->gone && !k->root; }),
-                     slots_.end());
-        SettleRegion();
-    });
+}
+
+// A single wake-up at the first fade's end. No composition callback keeps the window or the DLL past its lifetime.
+void App::Retire() {
+    double now = Tick(), wait = 0;
+    bool changed = false;
+    for (auto it = slots_.begin(); it != slots_.end();) {
+        Slot& s = **it;
+        if (!s.gone) {
+            ++it;
+            continue;
+        }
+        if (fades_ && s.stage.fade.Moving(now)) {
+            const double left = s.stage.fade.at + s.stage.fade.ms - now;
+            wait = wait ? std::min(wait, left) : left;
+            ++it;
+            continue;
+        }
+        if (s.root) rootVisual_.Children().Remove(s.root);
+        it = slots_.erase(it);
+        changed = true;
+    }
+    if (wait > 0) SetTimer(hwnd_, kFadeTimer, UINT(std::ceil(wait)), nullptr);
+    if (changed) SettleRegion();
 }
 
 // The box a card covers (DIPs in the window): where it is, or `moving`, the whole way from where it was: a card
@@ -2220,8 +2418,8 @@ rc::Box App::Covered(const Slot& s, bool moving) const {
 }
 
 // The cards' shapes as the region, unless cards are gliding: then once they are there (kRegionTimer). Cut to where
-// the cards will be while they are on their way, the window would show them in part; in 이슬 the glass under them,
-// which the cut does not reach, would show bare.
+// the cards will be while they are on their way, the window would show them in part, and the glass under them, which
+// the cut does not reach, bare.
 void App::SettleRegion() {
     if (!gliding_) SetRegion(false);
 }
@@ -2229,9 +2427,9 @@ void App::SettleRegion() {
 // The window takes clicks only on the cards: its region is their shapes (their boxes while they move).
 void App::SetRegion(bool moving) {
     gliding_ = moving;
-    // 이슬's glass is in the window underneath, cut by the same clip as the picture but not by this region: a region
-    // through a corner's edge pixels would take the picture's frost and rim off them and leave the glass bare. There
-    // the region lies a pixel outside every card, and the clip alone gives the picture its shape.
+    // The glass is in the window underneath, cut by the same clip as the picture but not by this region: a region
+    // through a corner's edge pixels would take the picture's tint and rim off them and leave the glass bare. So the
+    // region lies a pixel outside every card, and the clip alone gives the picture its shape.
     int past = under_ ? 1 : 0;
     HRGN all = CreateRectRgn(0, 0, 0, 0);
     for (auto& s : slots_) {
@@ -2259,11 +2457,11 @@ void App::SetRegion(bool moving) {
         KillTimer(hwnd_, kRegionTimer);
         SetTimer(hwnd_, kRegionTimer, kMorphMs + 40, nullptr);
     }
-    SetWindowRgn(hwnd_, all, TRUE);
+    if (!SetWindowRgn(hwnd_, all, TRUE)) DeleteObject(all);
     if (!under_) return;
-    // 이슬's glass takes no clicks: its window is cut to the cards' boxes and as far round them as their shadows
-    // reach, so nothing of it lies over the rest of the screen.
-    const rc::dew::Reach& reach = rc::dew::kReach;
+    // That window takes no clicks; it is cut to the cards' boxes and as far round them as their shadows reach, so
+    // nothing of it lies over the rest of the screen.
+    const rc::Reach reach = rc::ReachOf(look_.look);
     HRGN shade = CreateRectRgn(0, 0, 0, 0);
     for (auto& s : slots_) {
         if (s->gone || !s->placed) continue;
@@ -2278,21 +2476,26 @@ void App::SetRegion(bool moving) {
         if (GetWindowRgn(under_, old) != ERROR) CombineRgn(shade, shade, old, RGN_OR);
         DeleteObject(old);
     }
-    SetWindowRgn(under_, shade, TRUE);
+    if (!SetWindowRgn(under_, shade, TRUE)) DeleteObject(shade);
 }
 
-// A card changing is drawn again: a frame every 1/60 s, none at rest (the rings turn in composition: Spin).
+// A card changing is drawn again: a frame every 1/60 s, none at rest (the rings turn in composition: Spin). With the
+// pointer on the window there are frames for a card on its way too: another button may come under it.
 void App::ArmFrames() {
+    const double now = Tick();
     bool any = false;
-    for (auto& s : slots_) any = any || (s->animating && !s->gone);
+    if (!hidden_)
+        for (auto& s : slots_) any = any || (s->animating && !s->gone) || (tracking_ && s->stage.Moving(now));
     if (any == framing_) return;
     framing_ = any;
     if (any) {
         LARGE_INTEGER due{};
         due.QuadPart = -int64_t(kFrameMs * 10000);
         SetWaitableTimer(frameTimer_, &due, 0, nullptr, nullptr, FALSE);
-    } else {
+    } else if (frameTimer_) {
         CancelWaitableTimer(frameTimer_);
+        // Cancelling leaves an expired timer signalled. Take that last frame out of the message loop.
+        WaitForSingleObject(frameTimer_, 0);
     }
 }
 
@@ -2306,8 +2509,9 @@ void App::OnFrame() {
             s->animating = Moving(*s, now);
             Draw(*s, s->open || s->foldAt > now ? rc::View::Card : rc::View::Pill);
         }
-        any = any || (s->animating && !s->gone);
+        any = any || (s->animating && !s->gone) || (tracking_ && s->stage.Moving(now));
     }
+    if (tracking_ && Relight(now)) Layout();
     if (!editFor_.empty()) PlaceEdit();  // 보내기's box arrived: its edit box over it (PlaceEdit)
     if (!any) {
         framing_ = false;
@@ -2321,7 +2525,12 @@ void App::OnFrame() {
 }
 
 void App::Recover() {
-    // A lost device: make a new one and draw every card again.
+    // A lost device: make a new one and draw every card again. The pictures went with it, whether or not the new one
+    // can be made now.
+    for (auto& s : slots_) {
+        s->key.clear();
+        s->shineKey.clear();
+    }
     try {
         painter_->Reset();
         device_ = CreateDevice(d2d_.get(), d3d_);
@@ -2333,11 +2542,9 @@ void App::Recover() {
             s->surf = graphics_.CreateDrawingSurface({1, 1}, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized,
                                                      wgd::DirectXAlphaMode::Premultiplied);
             s->sprite.Brush().as<wuc::CompositionSurfaceBrush>().Surface(s->surf);
-            s->key.clear();
             s->shineSurf = graphics_.CreateDrawingSurface({1, 1}, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized,
                                                           wgd::DirectXAlphaMode::Premultiplied);
             s->shineWords.Surface(s->shineSurf);
-            s->shineKey.clear();
         }
     } catch (...) {
         Wh_Log(L"recover failed");
@@ -2372,12 +2579,43 @@ void App::OnSettings() {
     SettleRegion();
 }
 
+// Whether the card shows Bloom's request whole: every word of it (Painter::Fits), the card no taller than the room.
+bool App::Whole(const Slot& s, const rc::Ask& a) {
+    return painter_->Fits(a, look_, g_korean) &&
+           painter_->AskH(s.card, a, look_, rc::Ms(Now()), g_korean) <= rc::Room(room_, Margin());
+}
+
+// A T3 session's question is on no other card, so one too tall for the room takes fewer lines (rc::kRowLines), its
+// longer texts ending in an ellipsis. False when it is too tall even so.
+bool App::FitLines(const Slot& s, rc::Ask& a) {
+    auto tall = [&] { return painter_->AskH(s.card, a, look_, rc::Ms(Now()), g_korean) > rc::Room(room_, Margin()); };
+    a.tight = 0;
+    while (tall() && a.tight + 1 < int(std::size(rc::kRowLines))) a.tight++;
+    return !tall();
+}
+
+// What the cards ask, after the theme, the monitor, its scale or the cards' size changed how much a card holds: a
+// request no longer shown whole goes back to Bloom before a button under a part of it can be pressed, and a question
+// takes the lines there is room for.
+void App::Refit() {
+    press_.reset();  // the buttons are elsewhere now
+    for (auto it = asks_.begin(); it != asks_.end();) {
+        Slot* s = Find(it->first);
+        rc::Ask& a = it->second;
+        if (!s || (a.inRow ? FitLines(*s, a) : Whole(*s, a))) {
+            ++it;
+            continue;
+        }
+        if (!a.inRow) link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(a.id) + "}");
+        it = asks_.erase(it);
+    }
+}
+
 void App::OnLink(WPARAM what, std::string* line) {
     std::unique_ptr<std::string> own(line);
     CatchUp();
     if (what == rc::Link::kUp) {
-        link_.Send(std::string("{\"t\":\"hello\",\"v\":1,\"visibility\":true,\"approvals\":") +
-                   (cfg_.approvals ? "true" : "false") + "}");
+        link_.Send(rc::records::Hello(cfg_.approvals));
         for (auto& s : slots_) s->canAsked = false;  // asked again of this Bloom (Update)
         kinAsked_.clear();
         kinHeard_ = false;
@@ -2410,7 +2648,8 @@ void App::OnLink(WPARAM what, std::string* line) {
             CheckFullscreen();
             bool visible = Shows(winrt::to_string(o.GetNamedString(L"session", L"")),
                                  winrt::to_string(o.GetNamedString(L"phase", L"")), o.GetNamedNumber(L"pid", -1),
-                                 o.GetNamedNumber(L"since", 0), winrt::to_string(o.GetNamedString(L"requestId", L"")));
+                                 o.GetNamedNumber(L"since", 0), winrt::to_string(o.GetNamedString(L"requestId", L"")),
+                                 winrt::to_string(o.GetNamedString(L"company", L"claude")));
             link_.Send("{\"t\":\"visible\",\"id\":" + rc::JsonString(id) +
                        ",\"visible\":" + (visible ? "true" : "false") + "}");
             return;
@@ -2435,6 +2674,7 @@ void App::OnLink(WPARAM what, std::string* line) {
         };
         if (t == L"ask") {
             rc::Ask a;
+            a.number = ++asked_;
             a.id = winrt::to_string(o.GetNamedString(L"id", L""));
             askId = a.id;
             std::string session = winrt::to_string(o.GetNamedString(L"session", L""));
@@ -2448,13 +2688,11 @@ void App::OnLink(WPARAM what, std::string* line) {
                 a.sub = SubWho(session);
                 a.sourced = true;
             }
-            // Shown only whole (Fits; the card no taller than the room), and one at a time per card: a second one
+            // Shown only whole, and one at a time per card: a second one
             // (parallel subagents ask under their session's id) goes to Bloom's card, which shows several at once.
             CheckFullscreen();
             Slot* s = Find(card);
-            bool show = cfg_.approvals && s && !hidden_ && !a.id.empty() && !asks_.count(card) &&
-                        painter_->Fits(a, g_korean) &&
-                        painter_->AskH(s->card, a, look_, rc::Ms(Now()), g_korean) <= rc::Room(room_, Margin());
+            bool show = cfg_.approvals && s && !hidden_ && !a.id.empty() && !asks_.count(card) && Whole(*s, a);
             if (!show) {
                 link_.Send("{\"t\":\"none\",\"id\":" + rc::JsonString(a.id) + "}");
                 return;
@@ -2471,12 +2709,12 @@ void App::OnLink(WPARAM what, std::string* line) {
             answered = true;
         } else if (t == L"question") {
             // A T3 session's question with its choices, when it still waits on it: on its own card, or a sub-session's
-            // on the card of the session it works for. No other card shows it, so one too tall for the room takes
-            // fewer lines (rc::kRowLines), its longer texts ending in an ellipsis.
+            // on the card of the session it works for.
             std::string session = winrt::to_string(o.GetNamedString(L"session", L""));
             Slot* s = Find(CardFor(session));
             if (!s || !s->askOpened || s->askFor != session || asks_.count(s->id)) return;
             rc::Ask a;
+            a.number = ++asked_;
             a.requestId = winrt::to_string(o.GetNamedString(L"requestId", L""));
             a.id = "t3:" + session + ":" + a.requestId;
             a.tool = L"AskUserQuestion";
@@ -2488,9 +2726,10 @@ void App::OnLink(WPARAM what, std::string* line) {
             }
             questions(a);
             if (a.questions.empty()) return;
-            auto tall = [&] { return painter_->AskH(s->card, a, look_, rc::Ms(Now()), g_korean) > rc::Room(room_, Margin()); };
-            while (tall() && a.tight + 1 < int(std::size(rc::kRowLines))) a.tight++;
-            if (tall()) return;
+            if (!FitLines(*s, a)) return;
+            // Words begun for it before its choices came are its answer, not that of a question after it (SendSay).
+            if (s->draftAsk && s->draftFor == session && s->draftRequest.empty() && s->draftAskAt == s->askAt)
+                s->draftRequest = a.requestId;
             asks_[s->id] = std::move(a);
             Update();
         } else if (t == L"kin") {
@@ -2542,34 +2781,63 @@ void App::OnLink(WPARAM what, std::string* line) {
 
 // ---- input -------------------------------------------------------------------------------------------------------
 
-App::Slot* App::At(POINT client, rc::Hit* hit) {
-    float x = client.x / scale_, y = client.y / scale_;
+// The card and the button drawn at `client` all the while from `from` to `to` (Tick; rc::PressAt).
+App::Slot* App::At(POINT client, rc::Hit* hit, double from, double to) const {
+    std::vector<rc::OnScreen> cards;
+    std::vector<Slot*> of;
     for (auto& s : slots_) {
-        if (s->gone || !s->placed) continue;
-        const rc::Box& b = s->box;
-        if (x < b.x || y < b.y || x >= b.Right() || y >= b.Bottom()) continue;
-        if (hit) {
-            *hit = {};
-            float lx = x - b.x, ly = y - b.y;
-            // The buttons first (the header's whole row is the last resort).
-            for (int pass = 0; pass < 2 && hit->act == rc::Act::None; pass++)
-                for (const rc::Hit& h : s->laid.hits) {
-                    if ((h.act == rc::Act::Header) != (pass == 1)) continue;
-                    if (lx >= h.r.left && lx < h.r.right && ly >= h.r.top && ly < h.r.bottom) {
-                        *hit = h;
-                        break;
-                    }
-                }
-        }
-        return s.get();
+        if (!s->root || !s->placed) continue;
+        cards.push_back({&s->stage, &s->laid, s->gone});
+        of.push_back(s.get());
     }
-    return nullptr;
+    // The pixel's middle.
+    rc::Found found = rc::PressAt(cards, float(client.x) + 0.5f, float(client.y) + 0.5f, scale_, from, to);
+    if (hit) *hit = found.hit;
+    return found.card < 0 ? nullptr : of[found.card];
+}
+
+// When the mouse message in hand was made, at the earliest and at the latest: it may have waited while the cards were
+// drawn, or behind a line that moved them. Its time and the count it is read against go in steps.
+std::pair<double, double> App::MessageTicks() const {
+    constexpr double kStepMs = 16;
+    const double now = Tick(), made = now - double(std::max<LONG>(LONG(GetTickCount() - DWORD(GetMessageTime())), 0));
+    return {made - kStepMs, std::min(made + kStepMs, now)};
+}
+
+// The pointer held still while cards move under it: what is lit goes on being what a press would be for. Whether
+// anything changed.
+bool App::Relight(double now) {
+    rc::Hit hit;
+    Slot* under = At(pointer_, &hit, now, now);
+    if (under && under->markHeld && hit.act == rc::Act::Close) hit.act = rc::Act::Header;
+    bool changed = false;
+    for (auto& s : slots_) {
+        rc::Pointer ptr = s.get() == under ? rc::Pointer{hit.act, hit.q, hit.choice, false, true} : rc::Pointer{};
+        if (ptr == s->ptr) continue;
+        s->ptr = ptr;
+        changed = true;
+    }
+    return changed;
+}
+
+rc::Press App::PressOn(const Slot& s, const rc::Hit& hit) const {
+    auto a = asks_.find(s.id);
+    return rc::Press(s.id, a != asks_.end() ? &a->second : nullptr, hit);
 }
 
 void App::OnMouse(UINT msg, LPARAM lParam) {
     POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    pointer_ = p;
     rc::Hit hit;
-    Slot* s = At(p, &hit);
+    // What is lit is what is there now; a press is for what was there when it was made.
+    const double now = Tick();
+    const auto [from, to] = msg == WM_MOUSEMOVE ? std::pair{now, now} : MessageTicks();
+    Slot* s = At(p, &hit, from, to);
+    if (msg != WM_MOUSEMOVE && s && s->key.empty()) {
+        // Its picture is not of the card as it is now (it could not be drawn): a click there is not for what it asks.
+        press_.reset();
+        return;
+    }
     // A card opened from its mark alone (pill.width = icon) may have the pointer right where its mark is: there the
     // mark stays part of the header (a click opens the session) until the pointer has left it once, so that a click
     // meant for the folded mark does not close the card.
@@ -2590,8 +2858,8 @@ void App::OnMouse(UINT msg, LPARAM lParam) {
                 if (!on) k->markHeld = false;
                 changed = true;
             }
-            rc::Pointer ptr = on ? rc::Pointer{hit.act, hit.q, hit.choice, false} : rc::Pointer{};
-            if (ptr.hover != k->ptr.hover || ptr.q != k->ptr.q || ptr.choice != k->ptr.choice) {
+            rc::Pointer ptr = on ? rc::Pointer{hit.act, hit.q, hit.choice, false, true} : rc::Pointer{};
+            if (ptr != k->ptr) {
                 k->ptr = ptr;
                 changed = true;
             }
@@ -2605,14 +2873,19 @@ void App::OnMouse(UINT msg, LPARAM lParam) {
             else if (!s) SetTimer(hwnd_, kLeaveTimer, kLeaveMs, nullptr);
             else Layout();
         }
+        ArmFrames();
         return;
     }
     if (msg == WM_LBUTTONDOWN) {
         press_.reset();
+        if (s && hit.seen < rc::kSeen) return;  // on what was not there yet: for nothing, the card under it either
         // A click on the card away from the row typed in (its box, its send button) closes the row, as Esc does: the
         // buttons come back, the words are kept for the next 보내기. A row opened for a question stays (OnEditBlur).
-        // (보내기 itself, there while its box is still growing out of it, keeps the row.)
-        if (s && s->composing && !s->askOpened && hit.act != rc::Act::Field && hit.act != rc::Act::Say &&
+        // (보내기 itself, there while its box is still growing out of it, keeps the row.) Under a request the row is
+        // not seen, its buttons are in the row's place: a click there is for them, and the row is back after the
+        // answer.
+        bool request = s && s->card.phase == rc::Phase::Approve && s->ask && !s->ask->inRow;
+        if (s && s->composing && !request && !s->askOpened && hit.act != rc::Act::Field && hit.act != rc::Act::Say &&
             hit.act != rc::Act::Pick && hit.act != rc::Act::Page && hit.act != rc::Act::Reply) {
             if (editFor_ == s->id) Detach(true);
             s->composing = false;
@@ -2626,13 +2899,23 @@ void App::OnMouse(UINT msg, LPARAM lParam) {
             Act(*s, hit);
             return;
         }
-        if (s && hit.act != rc::Act::None) press_ = {s->id, hit.act};
+        if (s && hit.act != rc::Act::None) press_ = PressOn(*s, hit);
+        pressAt_ = p;
         return;
     }
     if (msg == WM_LBUTTONUP) {
-        auto was = press_;
-        press_.reset();
-        if (s && was && was->first == s->id && was->second == hit.act) Act(*s, hit);
+        auto was = std::exchange(press_, std::nullopt);
+        // A card moves when another one comes or grows. Under a pointer held still the press is for the button it went
+        // down on, wherever that is by now; a pointer moved off its button takes the press back.
+        if (was && std::abs(p.x - pressAt_.x) <= GetSystemMetrics(SM_CXDRAG) &&
+            std::abs(p.y - pressAt_.y) <= GetSystemMetrics(SM_CYDRAG)) {
+            s = Find(was->card);
+            hit = {};
+            if (s && !s->key.empty())
+                for (const rc::Hit& h : s->laid.hits)
+                    if (*was == PressOn(*s, h)) hit = h;
+        }
+        if (s && was && *was == PressOn(*s, hit)) Act(*s, hit);
         return;
     }
     if (msg == WM_RBUTTONUP && s && (s->card.phase == rc::Phase::Done || s->card.phase == rc::Phase::Stopped)) Dismiss(*s);
@@ -2640,6 +2923,7 @@ void App::OnMouse(UINT msg, LPARAM lParam) {
 
 void App::OnLeave() {
     tracking_ = false;
+    press_.reset();  // a button let go outside is never heard of, and the next one let go here may be another press's
     SetTimer(hwnd_, kLeaveTimer, kLeaveMs, nullptr);
 }
 
@@ -2733,6 +3017,7 @@ void App::Answer(Slot& s, const std::string& json) {
 // Open: as a click on Bloom's own card for the session does (its chat in the taskbar, or its window); without
 // Bloom, the session's window.
 void App::Open(Slot& s) {
+    if (!s.card.openable) return;
     if (link_.Up()) {
         if (DWORD bloom = link_.BloomPid()) AllowSetForegroundWindow(bloom);
         if (link_.Send("{\"t\":\"open\",\"session\":" + rc::JsonString(s.id) + ",\"pid\":" + std::to_string(s.pid) + "}"))
@@ -2867,8 +3152,9 @@ void App::PlaceEdit() {
     }
     if (editScale_ != scale_) {
         if (editFont_) DeleteObject(editFont_);
-        editFont_ = CreateFontW(-std::lround(12.5f * scale_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        editFont_ = CreateFontW(-std::lround(look_.size.button * scale_), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH, L"Segoe UI");
         SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(editFont_), TRUE);
         SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
         HDC dc = GetDC(edit_);
@@ -2918,6 +3204,7 @@ std::wstring App::EditText() const {
 // The words in `s`'s row to Bloom, with the choices picked for its T3 question; the row is the buttons again, saying
 // it is sending.
 void App::SendSay(Slot& s) {
+    if (s.key.empty()) return;  // not drawn as it is now (OnMouse): Enter answers no question that is not seen
     if (editFor_ == s.id) Detach(true);
     auto a = asks_.find(s.id);
     const rc::Ask* q = a != asks_.end() && a->second.inRow ? &a->second : nullptr;
@@ -2936,9 +3223,11 @@ void App::SendSay(Slot& s) {
     // card, or the card's own), else to the one it answers now; words begun for a question that is over go nowhere
     // (as Bloom's no-question: back in the box, saying so).
     rc::SayTo to = rc::SayTarget(s.id, s.draftFor, s.draftAsk, Blank(s.draft), s.askOpened, s.askFor);
+    if (s.draftAsk && s.draftRequest.empty() && s.draftAskAt != s.askAt) to.over = true;  // the row is another's now
     s.sent = s.draft;
     s.sentFor = s.draftFor;
     s.sentAsk = s.draftAsk;
+    s.sentAskAt = s.draftAskAt;
     s.sentRequest = std::move(s.draftRequest);
     s.draftRequest.clear();
     s.draft.clear();
@@ -2981,16 +3270,20 @@ void App::Said(Slot& s, bool ok, const std::wstring& word) {
         s.note = rc::Tr(ko, L"질문이 바뀌었습니다. 내용을 확인한 뒤 다시 보내세요",
                         L"The question changed. Check your reply and send it again");
     else
-        s.note = word == L"t3-off"      ? rc::Tr(ko, L"T3가 꺼져 있어 보내지 못했습니다", L"Could not send because T3 is not running")
-                 : word == L"no-thread" ? rc::Tr(ko, L"T3에서 이 세션을 찾을 수 없습니다", L"Could not find this session in T3")
-                 : word == L"bloom"     ? rc::Tr(ko, L"Bloom에 연결되지 않아 보내지 못했습니다", L"Could not send because Bloom is unreachable")
+        s.note = word == L"t3-off"
+                     ? rc::Tr(ko, L"T3가 꺼져 있어 보내지 못했습니다", L"Could not send because T3 is not running")
+                 : word == L"no-thread"
+                     ? rc::Tr(ko, L"T3에서 이 세션을 찾을 수 없습니다", L"Could not find this session in T3")
+                 : word == L"bloom"       ? rc::Tr(ko, L"Bloom에 연결되지 않아 보내지 못했습니다",
+                                                   L"Could not send because Bloom is unreachable")
                  : word == L"no-question" ? rc::Tr(ko, L"이미 종료된 질문입니다", L"This question has already ended")
-                                        : rc::Tr(ko, L"보내지 못했어요", L"Failed to send");
+                                          : rc::Tr(ko, L"보내지 못했습니다", L"Could not send");
     if (!ok && Blank(s.draft)) {
         // An old reply must not become a new message or go to a different question on another Enter.
         s.draft = s.sent;
         s.draftFor = s.sentFor;
         s.draftAsk = s.sentAsk;
+        s.draftAskAt = s.sentAskAt;
         s.draftRequest = s.sentRequest;
         if ((word == L"question-changed" || word == L"no-question") && !Blank(s.draft)) s.reviewNote = s.note;
     }
@@ -3048,6 +3341,7 @@ void App::OnEditChange() {
         s->reviewNote.clear();
         s->draftFor = rc::RowFor(s->id, s->askOpened, s->askFor);
         s->draftAsk = s->askOpened;
+        s->draftAskAt = s->askAt;
         s->draftRequest.clear();
         if (s->draftAsk && s->ask && s->ask->inRow) s->draftRequest = s->ask->requestId;
     }
@@ -3061,7 +3355,7 @@ LRESULT App::EditColors(HDC dc) {
         editBrush_ = CreateSolidBrush(ref(look_.field));
         editBg_ = look_.field;
     }
-    SetTextColor(dc, ref(look_.text));
+    SetTextColor(dc, ref(look_.look.text));
     SetBkColor(dc, ref(look_.field));
     return reinterpret_cast<LRESULT>(editBrush_);
 }
@@ -3248,7 +3542,8 @@ void App::TickBody(bool rescan) {
         rescanAt_ = t;
         auto now = ConfigFolders();
         std::vector<std::wstring> had;
-        for (auto& f : folders_) had.push_back(f.dir);
+        for (auto& f : folders_)
+            if (!f.records) had.push_back(f.dir);
         if (now != had) {
             StopReaders();
             StartReaders();
@@ -3312,7 +3607,8 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 GetCursorPos(&p);
                 ScreenToClient(hwnd, &p);
                 rc::Hit hit;
-                bool hand = self && self->At(p, &hit) && hit.act != rc::Act::None;
+                const double now = self ? self->Tick() : 0;
+                bool hand = self && self->At(p, &hit, now, now) && hit.act != rc::Act::None;
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
@@ -3326,7 +3622,8 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     POINT p;
                     GetCursorPos(&p);
                     ScreenToClient(hwnd, &p);
-                    App::Slot* under = self->At(p, nullptr);
+                    const double now = self->Tick();
+                    App::Slot* under = self->At(p, nullptr, now, now);
                     for (auto& s : self->slots_)
                         if (s.get() != under) s->hover = false, s->markHeld = false, s->ptr = {};
                     self->Update();
@@ -3345,6 +3642,10 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 } else if (wParam == kReaderTimer) {
                     KillTimer(hwnd, kReaderTimer);
                     self->RestartReaders();
+                } else if (wParam == kFadeTimer) {
+                    KillTimer(hwnd, kFadeTimer);
+                    self->Retire();
+                    self->Pace();
                 }
                 return 0;
             case kSnapshotMsg: {
@@ -3399,7 +3700,12 @@ HANDLE g_thread = nullptr;
 DWORD WINAPI UiThread(void* param) {
     HANDLE stop = param;  // StopUi closes it only after this thread has ended
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    try {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+    } catch (...) {
+        Wh_Log(L"could not initialize the cards' apartment: %08X", winrt::to_hresult());
+        return 1;
+    }
     {
         App app;
         bool ok = false;
@@ -3459,6 +3765,7 @@ void StopUi() {
         if (!ended) {
             // It may still wait on the stop event: leave it open (and set) rather than hand it a closed handle.
             Wh_Log(L"the cards' thread did not end");
+            bloom::HoldForGood();
             g_stop = nullptr;
             return;
         }

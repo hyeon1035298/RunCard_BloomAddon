@@ -64,14 +64,15 @@ struct AskLines {
     int question, label, about;
 };
 // Bloom's request is shown whole within these, else Bloom's own card shows it (Painter::Fits).
-constexpr AskLines kWholeLines{3, 2, 3};
+constexpr AskLines kWholeLines{4, 3, 4};
 // A T3 session's question has no other card to go to, so the card always shows it: with more lines, a text past them
 // ending in an ellipsis, and with the next step's fewer while the card would be taller than its room.
-constexpr AskLines kRowLines[] = {{6, 3, 6}, {3, 2, 3}, {2, 1, 1}, {1, 1, 0}};
+constexpr AskLines kRowLines[] = {{7, 3, 7}, {3, 2, 3}, {2, 1, 1}, {1, 1, 0}};
 
 // A request from Bloom waiting on this session's card.
 struct Ask {
     std::string id;
+    uint64_t number = 0;  // which one it is of all that came to the window, from 1: an `id` may come again (Press)
     bool inRow = false;  // a T3 session's question (Bloom's `question`): answered through the row to type in, not Bloom's request
     int tight = 0;       // ... the step of kRowLines its texts are cut to
     AskLines Lines() const { return inRow ? kRowLines[std::clamp(tight, 0, int(std::size(kRowLines)) - 1)] : kWholeLines; }
@@ -80,7 +81,7 @@ struct Ask {
     std::vector<Question> questions;
     std::vector<std::vector<int>> picks;  // the choices picked so far, per question
     int page = 0;                         // the question shown: several are shown one at a time
-    // A sub's request on the card of the session it works for: the line saying whose it is ("하위 · 문서 정리"), and the
+    // A sub's request on the card of the session it works for: the line saying whose it is ("하위, 문서 정리"), and the
     // sub-session it came from (a T3 sub's: its answers go there; empty for a subagent's, which asks under the card's).
     std::wstring sub;
     std::string from;
@@ -107,6 +108,7 @@ struct Ask {
 struct Card {
     std::string id;       // the session's id (its transcript's name)
     std::wstring title;   // the session's title, else its folder
+    std::wstring project;  // the folder it works in
     std::wstring model;   // "Claude Sonnet 5.5"
     Phase phase = Phase::Work;
     Ms turnStart = 0;
@@ -130,7 +132,12 @@ struct Card {
     int agentsRunning = 0;    // its own subagents still at work (background agents, workflow agents: past the turn too)
     int tasksRunning = 0;  // background commands it started still running (Bash or Monitor run on, past the turn too)
     Ms subsEnd = 0;           // when the last of its subs' steps shown ended (WorkOn; its subs may be hidden after)
-    std::wstring subAsk;      // the row answers a sub's question: whose ("하위 · 문서 정리"); empty: none
+    std::wstring subAsk;      // the row answers a sub's question: whose ("하위, 문서 정리"); empty: none
+    std::string company = "claude";
+    bool statusFiles = true, openable = true;
+    bool failed = false;
+    std::optional<double> context;
+    int64_t contextTokens = 0;
 };
 
 // ---- words ------------------------------------------------------------------------------------------------------
@@ -261,8 +268,9 @@ inline Step Words(const Run& r, bool ko) {
                 s.done = Tr(ko, L"파일 " + Num(n) + L"개 읽음", L"Read " + Num(n) + L" files");
                 s.running = Tr(ko, L"파일 " + Num(n) + L"개 읽는 중", L"Reading " + Num(n) + L" files");
             } else {
-                s.done = Tr(ko, one + L" 읽음", L"Read " + one);
-                s.running = Tr(ko, one + L" 읽는 중", L"Reading " + one);
+                auto file = one.empty() ? Tr(ko, L"파일", L"file") : one;
+                s.done = Tr(ko, file + L" 읽음", L"Read " + file);
+                s.running = Tr(ko, file + L" 읽는 중", L"Reading " + file);
             }
             break;
         case Icon::Search:
@@ -275,17 +283,18 @@ inline Step Words(const Run& r, bool ko) {
                 s.done = Tr(ko, L"파일 " + Num(n) + L"개 편집함", L"Edited " + Num(n) + L" files");
                 s.running = Tr(ko, L"파일 " + Num(n) + L"개 편집하는 중", L"Editing " + Num(n) + L" files");
             } else {
-                s.done = Tr(ko, one + L" 편집함", L"Edited " + one);
-                s.running = Tr(ko, one + L" 편집하는 중", L"Editing " + one);
+                auto file = one.empty() ? Tr(ko, L"파일", L"file") : one;
+                s.done = Tr(ko, file + L" 편집함", L"Edited " + file);
+                s.running = Tr(ko, file + L" 편집하는 중", L"Editing " + file);
             }
             break;
         case Icon::Shell:
             if (r.calls > 1) {
                 s.done = Tr(ko, L"명령 " + count + L"개 실행함", L"Ran " + count + L" commands");
-                s.running = Tr(ko, L"명령 실행 중 · ", L"Running command · ") + one;
+                s.running = Tr(ko, L"명령 실행 중", L"Running command") + (one.empty() ? L"" : L", " + one);
             } else {
                 s.done = one.empty() ? Tr(ko, L"명령 실행함", L"Ran command") : one;
-                s.running = Tr(ko, L"명령 실행 중", L"Running command") + (one.empty() ? L"" : L" · " + one);
+                s.running = Tr(ko, L"명령 실행 중", L"Running command") + (one.empty() ? L"" : L", " + one);
             }
             break;
         case Icon::Web:
@@ -306,13 +315,14 @@ inline Step Words(const Run& r, bool ko) {
                 s.done = Tr(ko, L"에이전트 " + count + L"개", count + L" agents");
                 s.running = Tr(ko, L"에이전트 " + count + L"개 일하는 중", count + L" agents working");
             } else {
-                s.done = Tr(ko, L"에이전트 · ", L"Agent · ") + one;
-                s.running = Tr(ko, L"에이전트 일하는 중 · ", L"Agent working · ") + one;
+                auto detail = one.empty() ? L"" : L", " + one;
+                s.done = Tr(ko, L"에이전트", L"Agent") + detail;
+                s.running = Tr(ko, L"에이전트 일하는 중", L"Agent working") + detail;
             }
             break;
         case Icon::Skill:
-            s.done = Tr(ko, L"스킬 · ", L"Skill · ") + one;
-            s.running = Tr(ko, L"스킬 읽는 중 · ", L"Reading skill · ") + one;
+            s.done = Tr(ko, L"스킬, ", L"Skill, ") + one;
+            s.running = Tr(ko, L"스킬 읽는 중, ", L"Reading skill, ") + one;
             break;
         case Icon::Question:
             s.done = Tr(ko, L"질문에 답함", L"Answered question");
@@ -472,8 +482,19 @@ inline Card CardOf(const si::SessionView& v, bool ko, Ms now = 0, Ms since = 0) 
     Card c;
     c.id = v.id;
     c.title = v.title.empty() ? v.project : v.title;
+    c.project = v.project;
     // The main loop's model: a subagent's steps never change it (the board takes its model from the main loop only).
-    c.model = v.map.model ? ModelName(*v.map.model) : std::wstring();
+    c.company = v.company;
+    if (!v.statusFiles && c.title.empty()) c.title = c.company == "codex" ? L"Codex" : si::lotmap::Widen(c.company);
+    c.statusFiles = c.openable = v.statusFiles;
+    c.failed = v.failed;
+    c.context = v.context;
+    c.contextTokens = v.contextTokens;
+    if (v.map.model) {
+        const std::string& id = *v.map.model;
+        c.model = v.statusFiles || id.starts_with("claude-") ? ModelName(id) : OtherModelName(si::lotmap::Widen(id));
+        if (!v.effort.empty()) c.model += L" " + si::lotmap::Widen(v.effort);
+    }
     c.turnStart = v.map.turnStartedAt.value_or(0);
     c.turnEnd = v.map.turnEndedAt;
     c.filesChanged = v.map.filesChanged;
@@ -484,7 +505,9 @@ inline Card CardOf(const si::SessionView& v, bool ko, Ms now = 0, Ms since = 0) 
     if (c.asking)
         for (auto it = c.steps.rbegin(); it != c.steps.rend(); ++it)
             if (!it->endedAt && !it->sub && it->icon == Icon::Plan) c.askingPlan = true;
-    c.phase = c.turnEnd ? (v.map.turnAborted ? Phase::Stopped : Phase::Done) : c.asking ? Phase::Ask : Phase::Work;
+    c.phase = c.turnEnd  ? (v.map.turnAborted || c.failed ? Phase::Stopped : Phase::Done)
+              : c.asking ? Phase::Ask
+                         : Phase::Work;
     return c;
 }
 
@@ -503,16 +526,16 @@ inline const Step* Under(const Card& c) {
 // ---- sub-sessions: Bloom's `kin` ----------------------------------------------------------------------------------
 // A T3 session can start sub-sessions (T3 threads of their own: Claude, Codex, Gemini...). Bloom, which reads T3 Code's
 // state, names a session's parent and its subs at work when asked; the card of the session that started them shows
-// their work among its steps, and a Claude sub-session (whose transcript is read here like any) gets no card of its
+// their work among its steps, and a sub-session with a transcript here gets no card of its
 // own. Its subs' subs (and theirs) are taken in by the same card, each with its own number.
 
 enum class KidState : uint8_t { Run, Ask, Done, Failed, Stopped };
 
 // One sub-session, as Bloom's `kin` names it.
 struct Kid {
-    std::string thread, session;  // its T3 thread, and its Claude Code session (empty when it has none: Codex...)
+    std::string thread, session;  // its T3 thread and the native session id, when known
     std::wstring title;           // the thread's title
-    std::string company = "other";  // claude, codex, gemini, other
+    std::string company = "other";  // source of the native session
     std::string model;            // the model id T3 runs it on
     KidState state = KidState::Run;
     Ms start = 0;
@@ -558,7 +581,7 @@ inline std::optional<Kin> ParseKin(std::string_view line) {
         if (kid.session == k.session) continue;
         kid.title = si::lotmap::Widen(str(v["title"]));
         std::string company = str(v["company"]);
-        if (company == "claude" || company == "codex" || company == "gemini") kid.company = company;
+        if (!company.empty()) kid.company = company;
         kid.model = str(v["model"]);
         if (v["start"].IsNumber()) kid.start = Ms(v["start"].Num());
         if (v["end"].IsNumber()) kid.end = Ms(v["end"].Num());
@@ -594,7 +617,7 @@ inline std::string CardFor(const std::string& id, const std::map<std::string, Ki
     return ParentOf(at, kin, ids).empty() ? at : id;
 }
 
-// A sub-session a card takes in: what Bloom says of it, and its transcript when it is a Claude session read here.
+// A sub-session a card takes in: what Bloom says of it, and its transcript when read here.
 struct Child {
     std::string thread, session;
     std::wstring title;
@@ -635,7 +658,10 @@ inline std::vector<Child> ChildrenOf(const std::string& main, const std::map<std
             ch.working = kid.Working();
             ch.asking = kid.state == KidState::Ask;
             ch.start = kid.start;
-            if (v != views.end()) ch.view = v->second;
+            if (v != views.end()) {
+                ch.view = v->second;
+                ch.company = ch.view->company;
+            }
             out.push_back(std::move(ch));
         }
     };
@@ -647,6 +673,7 @@ inline std::vector<Child> ChildrenOf(const std::string& main, const std::map<std
         if (!ours(id) || had(id, {})) continue;
         Child ch;
         ch.session = id;
+        ch.company = v->company;
         ch.title = v->title.empty() ? v->project : v->title;
         if (v->map.model) ch.model = *v->map.model;
         ch.asking = v->status == si::SessionState::Ask;
@@ -657,17 +684,20 @@ inline std::vector<Child> ChildrenOf(const std::string& main, const std::map<std
     return out;
 }
 
-// "Codex 하위 · 문서 정리": a sub-session named by its company and title; `waiting`: "Codex 하위가 답을 기다리는 중 ·
+// "Codex 하위, 문서 정리": a sub-session named by its company and title; `waiting`: "Codex 하위가 답을 기다리는 중,
 // 문서 정리" (the waiting before the title, which a long one would cut off).
 inline std::wstring SubName(const Child& ch, bool ko, bool waiting = false) {
-    std::wstring who = ch.company == "claude" ? L"Claude" : ch.company == "codex" ? L"Codex" : ch.company == "gemini" ? L"Gemini"
-                                                                                  : Tr(ko, L"다른 AI", L"Other AI");
+    std::wstring who = ch.company == "claude"   ? L"Claude"
+                       : ch.company == "codex"  ? L"Codex"
+                       : ch.company == "omp"    ? L"omp"
+                       : ch.company == "gemini" ? L"Gemini"
+                                                : Tr(ko, L"다른 AI", L"Other AI");
     std::wstring sub = waiting ? Tr(ko, L" 하위가 답을 기다리는 중", L" subtask waiting for answer") : Tr(ko, L" 하위", L" subtask");
-    return who + sub + (ch.title.empty() ? L"" : L" \x00B7 " + ch.title);
+    return who + sub + (ch.title.empty() ? L"" : L", " + ch.title);
 }
 
-// The card's subs taken in: each Claude sub-session's steps since the card's turn began (from its own transcript),
-// marked as that sub's; a sub-session at work with no transcript here (Codex, Gemini) or no steps yet one running step
+// The card's subs taken in: each sub-session's steps since the card's turn began (from its own transcript),
+// marked as that sub's; a sub-session at work with no transcript here or no steps yet one running step
 // saying who it is. Every step in the order it began; the subs at work counted.
 inline void TakeIn(Card& c, const std::vector<Child>& kids, bool ko) {
     std::vector<Step> subs;
@@ -837,7 +867,7 @@ inline bool Lingers(const Card& c, Ms now, double doneMs, Ms lastKid = 0) {
 }
 
 // Whose a request Bloom passed on under the card's own session is: a subagent's when the tool asking runs only in
-// subagents' loops. The line saying so ("하위 에이전트 · <its Agent call's words>" when one Agent call runs), empty
+// subagents' loops. The line saying so ("하위 에이전트, <its Agent call's words>" when one Agent call runs), empty
 // for the main loop's; nothing while no call of that tool runs on the board yet (it is read a moment after).
 inline std::optional<std::wstring> SubagentAsking(const si::Board& b, const std::wstring& tool, bool ko) {
     std::string t = si::lotmap::Narrow(tool);
@@ -858,7 +888,7 @@ inline std::optional<std::wstring> SubagentAsking(const si::Board& b, const std:
     }
     if (!sub) return std::nullopt;
     std::wstring who = Tr(ko, L"하위 에이전트", L"Subagent");
-    return agents == 1 && !agent->label.empty() ? who + L" \x00B7 " + agent->label : who;
+    return agents == 1 && !agent->label.empty() ? who + L", " + agent->label : who;
 }
 
 }  // namespace rc

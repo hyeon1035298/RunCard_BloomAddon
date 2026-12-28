@@ -2,15 +2,20 @@
 //
 // Run card test program: draws cards outside explorer, into a PNG, from invented sessions (no transcript is read).
 // It shows each state the card has, dark and light, at twice the size, so the picture can be checked against the
-// design it follows; and it checks a few facts about the steps (exit code 1 when one fails).
+// design it follows; and it checks a few facts about the steps and the picture (exit code 1 when one fails).
 //
-//   card-host.exe <out.png> [--ko|--en] [--accent RRGGBB] [--accent-dark RRGGBB] [--dew]
-//   --accent sets the accent of both themes, --accent-dark after it the dark theme's alone; --dew draws the picture
-//   in 이슬 (the checks are the same either way).
+//   card-host.exe <out.png> [--ko|--en] [--look default|glass] [--accent RRGGBB] [--accent-dark RRGGBB]
+//                 [--solid] [--see N] [--cards N] [--scale N] [--width N]
+//   --look draws the cards in that theme of Bloom's (default), and checks them there (the colours and the click places
+//   are checked in every theme each time); --accent sets the accent of both themes, --accent-dark after it the dark
+//   theme's alone; --solid draws them as with Bloom's glass off, --see at that
+//   유리 투명도 (30) and --cards with that 카드 투명도 (none chosen); --scale is the picture's size in percent (200);
+//   --width draws the cards that wide (DIPs), as a small monitor may have them.
 
 #include "../mod/rc_draw.h"
 #include "../mod/rc_link.h"
 #include "../mod/rc_place.h"
+#include "../mod/rc_records.h"
 #include "../mod/si/si_board.h"
 
 #include <d2d1_1.h>
@@ -18,8 +23,11 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -446,7 +454,7 @@ void KinChecks(bool ko) {
               a1->subOf == "agent:a1" && a2 && a2->sub && late && late->sub && late->subOf == "agent:a1" && kid && kid->sub &&
               kid->subOf == "session:child" && codex && codex->sub && codex->subOf == "thread:t2" && !codex->endedAt,
           "merge: main, subagent and sub-session steps in the order they began, the subs' marked");
-    Check(codex && codex->running == rc::Tr(ko, L"Codex 하위 · Lint cleanup", L"Codex subtask · Lint cleanup"),
+    Check(codex && codex->running == rc::Tr(ko, L"Codex 하위, Lint cleanup", L"Codex subtask, Lint cleanup"),
           "merge: a Codex sub-session is one running step naming it");
     Check(c.model == L"Claude Opus 5.5" && c.kidsRunning == 2, "merge: the model line stays the main model; two subs at work");
     Check(rc::Under(c) == kid, "merge: the headline names the newest step under way (the sub-session's)");
@@ -621,8 +629,9 @@ void KinChecks(bool ko) {
     asking.map.entries.push_back(Sub(E("Bash", L"Run the tests", 6.5, -1), "a1"));
     auto who = rc::SubagentAsking(asking.map, L"Bash", ko);
     asking.map.entries.push_back(E("Bash", L"git status", 6.6, -1));
-    Check(who && *who == rc::Tr(ko, L"하위 에이전트 · Review the diff", L"Subagent · Review the diff") &&
-              rc::SubagentAsking(asking.map, L"Bash", ko) == std::wstring() && !rc::SubagentAsking(asking.map, L"Edit", ko),
+    Check(who && *who == rc::Tr(ko, L"하위 에이전트, Review the diff", L"Subagent, Review the diff") &&
+              rc::SubagentAsking(asking.map, L"Bash", ko) == std::wstring() &&
+              !rc::SubagentAsking(asking.map, L"Edit", ko),
           "subagent ask: told from the board (a subagent's, the main loop's, not there yet)");
 
     // The line to Bloom: an answer to the sub-session's question goes to that session.
@@ -726,7 +735,8 @@ void LineageChecks(bool ko) {
         const rc::Step* wait = StepOf(c, "thread:t2");
         int subs = 0;
         for (auto& s : c.steps) subs += s.sub;
-        std::wstring says = rc::Tr(ko, L"Codex 하위가 답을 기다리는 중 \x00B7 Lint cleanup", L"Codex subtask waiting for answer \x00B7 Lint cleanup");
+        std::wstring says = rc::Tr(ko, L"Codex 하위가 답을 기다리는 중, Lint cleanup",
+                                   L"Codex subtask waiting for answer, Lint cleanup");
         Check(wait && wait->asks && subs == 1 && wait->subNo == 3 && wait->running == says,
               "subs off: a Codex sub waiting on an answer keeps its line, numbered; the other sub steps stay hidden");
     }
@@ -745,6 +755,162 @@ void LineageChecks(bool ko) {
                   same(rc::SayTarget("main", "", false, false, true, "grand"), "grand", false) &&
                   rc::RowFor("main", true, "child") == "child" && rc::RowFor("main", false, "child") == "main",
               "say: no words begun (choices only), or no target kept: what the row answers now");
+    }
+}
+
+void RecordChecks(bool ko) {
+    using namespace rc::records;
+    si::json::Doc hello;
+    Check(hello.Parse(Hello(true)) && hello.Root()["visibility"].IsTrue() && hello.Root()["approvals"].IsTrue() &&
+              hello.Root()["companies"].Count() == 3 && hello.Root()["companies"].First().Next().Str() == "codex" &&
+              hello.Root()["companies"].First().Next().Next().Str() == "omp",
+          "hello advertises all card sources");
+    auto feed = [](Record& r, std::string body, int second = 0) {
+        r.Line("{\"timestamp\":" + std::to_string(kT0 + second * 1000) + "," + body + "}", kT0 + 30000);
+    };
+    auto card = [&](Record& r) { return rc::CardOf(r.state.view, ko, kT0 + 30000); };
+    const char* start = R"("type":"event_msg","payload":{"type":"task_started","model_context_window":10000})";
+    Record a{&kRollout};
+    feed(
+        a,
+        R"("type":"session_meta","payload":{"id":"main","source":"vscode","model_provider":"local","cwd":"C:/project"})");
+    feed(a, start);
+    feed(a, R"("type":"turn_context","payload":{"model":"test-local","effort":"high"})");
+    feed(
+        a,
+        R"("type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"f","arguments":"{}"})",
+        1);
+    feed(a, R"("type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":4200}}})",
+         2);
+    auto running = card(a);
+    Check(running.phase == rc::Phase::Work && !running.openable && running.steps.size() == 1 &&
+              running.steps[0].icon == rc::Icon::Shell && !running.steps[0].endedAt && running.context == 42 &&
+              running.model == L"test-local high" && running.company == "codex",
+          "local model, effort, window and live command without terminal controls");
+    feed(a, R"("type":"response_item","payload":{"type":"function_call_output","call_id":"f"})", 3);
+    feed(
+        a,
+        R"("type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"apply_patch","call_id":"g"})",
+        4);
+    feed(
+        a,
+        R"("type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"edge","changes":{"src/test.txt":{}}}})",
+        5);
+    feed(a, R"("type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"g"})", 5);
+    auto changed = card(a);
+    Check(changed.steps.size() == 2 && changed.filesChanged == 1 && changed.steps[0].endedAt == kT0 + 3000 &&
+              changed.steps[1].icon == rc::Icon::Edit && changed.steps[1].endedAt == kT0 + 5000,
+          "a native item replaces the wrapper, outputs match by call id");
+    feed(a, R"("type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q"})",
+         6);
+    Check(card(a).phase == rc::Phase::Ask, "waiting for user input");
+    feed(a, R"("type":"response_item","payload":{"type":"function_call_output","call_id":"q"})", 7);
+    Check(card(a).phase == rc::Phase::Work, "the reply resumes work");
+    feed(a, R"("type":"event_msg","payload":{"type":"task_complete"})", 8);
+    auto done = card(a);
+    Check(done.phase == rc::Phase::Done && done.turnEnd == kT0 + 8000 && rc::Lingers(done, kT0 + 9000, 2000) &&
+              !rc::Lingers(done, kT0 + 10000, 2000),
+          "Codex completion and timeout");
+    feed(a, start, 9);
+    feed(a, R"("type":"event_msg","payload":{"type":"turn_aborted"})", 10);
+    Check(card(a).phase == rc::Phase::Stopped && !card(a).failed && card(a).steps.empty(),
+          "interruption starts no completion");
+    for (auto mode : {R"("source":"exec")", R"("originator":"codex_exec")",
+                      R"("source":{"subagent":{"thread_spawn":{"parent_thread_id":"main"}}})",
+                      R"("cwd":"C:/Example/Bloom/ai/chat")"}) {
+        Record r{&kRollout};
+        feed(r, std::string(R"("type":"session_meta","payload":{"id":"ignored",)") + mode + "}");
+        Check(r.state.skip, "no program, native agent or Bloom card");
+    }
+    Record parallel{&kRollout};
+    feed(parallel, start);
+    for (auto name : {"a", "b"})
+        feed(parallel,
+             std::string(
+                 R"("type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":")") +
+                 name + "\"}",
+             1);
+    feed(parallel,
+         R"("type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"a"}})", 2);
+    auto& entries = parallel.state.view.map.entries;
+    Check(entries.size() == 2 && entries[0].endedAt && !entries[1].endedAt,
+          "a native completion does not take another parallel tool");
+    feed(
+        parallel,
+        R"("type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"apply_patch *** Add File: example","call_id":"wrapper"})",
+        3);
+    Check(entries.back().label.empty() && parallel.state.files.empty(), "wrapper text is never a patch label");
+    feed(
+        parallel,
+        R"("type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","changes":{"new.txt":{}}}})",
+        4);
+    Check(entries.back().endedAt && !entries[1].endedAt, "a nameless native item finishes the wrapper");
+    Record fork{&kRollout};
+    feed(fork, R"("type":"session_meta","payload":{"id":"branch","forked_from_id":"main"})");
+    feed(fork, start);
+    feed(fork, R"("type":"turn_context","payload":{"model":"gpt-5.4-mini","effort":"low"})");
+    feed(fork, R"("type":"event_msg","payload":{"type":"turn_aborted","thread_id":"main"})");
+    Check(
+        !fork.state.skip && card(fork).id == "branch" && fork.state.Active() && card(fork).model == L"GPT-5.4 Mini low",
+        "a fork keeps its own identity and ignores the other thread's ending");
+    Record b{&kMessages};
+    auto user = R"("type":"message","message":{"role":"user","content":[]})";
+    feed(b, R"("type":"title","title":"proof")");
+    feed(b, R"("type":"session","id":"child","version":3,"cwd":"C:/paper")");
+    feed(b, R"("type":"model_change","model":"sample/mini","contextWindow":2000)");
+    feed(b, R"("type":"thinking_level_change","thinkingLevel":"medium")");
+    feed(b, user, 1);
+    feed(
+        b,
+        R"("type":"message","message":{"role":"assistant","stopReason":"toolUse","contextSnapshot":{"promptTokens":500},"content":[{"type":"toolCall","name":"read","arguments":{"path":"src/book.ts"},"id":"c"}]})",
+        2);
+    auto work = card(b);
+    Check(work.title == L"proof" && work.model == L"mini medium" && work.context == 25 && work.steps.size() == 1 &&
+              work.steps[0].icon == rc::Icon::Read && work.phase == rc::Phase::Work && !work.openable,
+          "omp tool in progress");
+    feed(b, R"("type":"message","message":{"role":"toolResult","toolCallId":"c","isError":true})", 3);
+    Check(card(b).steps.size() == 1 && card(b).steps[0].failed && b.state.Active(),
+          "a tool error is not the end of an omp turn");
+    feed(b, R"("type":"message","message":{"role":"assistant","stopReason":"stop"})", 4);
+    Check(card(b).phase == rc::Phase::Done, "omp done");
+    feed(b, user, 5);
+    feed(b, R"("type":"message","message":{"role":"assistant","stopReason":"aborted"})", 6);
+    Check(card(b).phase == rc::Phase::Stopped && !card(b).failed, "omp aborted");
+    feed(b, user, 7);
+    feed(b, R"("type":"message","message":{"role":"assistant","stopReason":"error"})", 8);
+    Check(card(b).phase == rc::Phase::Stopped && card(b).failed, "omp failure is not a completion");
+    Record quiet{&kMessages};
+    feed(quiet, R"("type":"session","id":"quiet","mode":"print")");
+    Check(quiet.state.skip, "omp print metadata");
+    Record sub{&kMessages};
+    feed(sub, R"("type":"session","id":"ignored","parentSessionId":"main")");
+    Check(sub.state.skip && PrintMode(L"omp.exe -p") && PrintMode(L"omp.exe --print") &&
+              !PrintMode(L"omp.exe --mode rpc"),
+          "native omp subagents and print switches");
+    feed(a, start, 11);
+    feed(a, R"("type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"plan"})", 12);
+    Check(!Live(a, kT0 + 300000, {}) && Live(a, kT0 + 300000, {{&kRollout, kT0, false}}) &&
+              !Live(a, kT0 + 2000000, {{&kRollout, kT0, false}}),
+          "process lifetime and orphan limits");
+    for (bool native : {false, true}) {
+        auto main = native ? fork.state.view : ::Session(false);
+        main.id = "parent";
+        auto child = a.state.view;
+        child.id = "child";
+        rc::Kin family;
+        family.session = "parent";
+        rc::Kid k;
+        k.session = "child";
+        k.company = "codex";
+        k.state = rc::KidState::Run;
+        family.kids.push_back(k);
+        std::map<std::string, rc::Kin> kin{{"parent", family}};
+        std::map<std::string, const si::SessionView*> views{{"parent", &main}, {"child", &child}};
+        auto c = rc::CardOf(main, ko);
+        rc::TakeIn(c, rc::ChildrenOf("parent", kin, views), ko);
+        Check(rc::CardFor("child", kin, {"parent", "child"}) == "parent" && c.kidsRunning == 1 && !c.steps.empty() &&
+                  c.steps.back().sub && c.steps.back().icon == rc::Icon::Todo,
+              native ? "real steps on a Codex parent" : "real steps on a Claude parent");
     }
 }
 
@@ -774,35 +940,72 @@ bool SavePng(IWICImagingFactory* wic, IWICBitmap* bitmap, const wchar_t* path) {
 const rc::Motion* MotionOf(const Shot& s) { return s.motion ? &*s.motion : nullptr; }
 const rc::Ask* AskOf(const Shot& s) { return s.ask ? &*s.ask : nullptr; }
 
-// A shot drawn at the dc's transform as the cards' window shows it. 이슬's body is a plain rectangle that the window's
-// clip cuts to the card's shape; here a layer of that shape does.
-rc::Laid Shown(ID2D1Factory1* d2d, ID2D1DeviceContext* dc, rc::Painter& painter, const Shot& s, const rc::Palette& p, bool ko,
-               bool ring) {
+// How the pictures are drawn.
+struct Options {
+    rc::Style style = rc::Style::kDefault;
+    uint32_t accentDark = 0xFFE4E4E4, accentLight = 0xFF2E2E2E;  // Bloom's gray
+    bool solid = false;
+    float scale = 2;
+    float width = 0;                                     // of the open cards in the picture; 0: as the theme has them
+    int see = bloom::kOwnSee, cards = bloom::kOwnCards;  // Bloom's 유리 투명도 and 카드 투명도
+};
+constexpr rc::Style kStyles[] = {rc::Style::kDefault, rc::Style::kGlass};
+
+const char* NameOf(rc::Style style) {
+    return style == rc::Style::kGlass ? "glass" : "default";
+}
+
+rc::Palette Colours(const Options& o, bool light) {
+    return rc::MakePalette({o.style, light, light ? o.accentLight : o.accentDark, o.solid ? -1 : o.see, o.cards, true});
+}
+
+// A shot drawn at the dc's transform as the cards' window shows it. A card's body is a plain rectangle that the
+// window's clip cuts to the card's shape; here a layer of that shape does. `desk`: the colour behind the card, for its
+// shadows on it and the glass over it (0: neither).
+rc::Laid Shown(ID2D1Factory1* d2d,
+               ID2D1DeviceContext* dc,
+               rc::Painter& painter,
+               const Shot& s,
+               const rc::Palette& p,
+               bool ko,
+               bool ring,
+               uint32_t desk = 0) {
+    rc::Laid at = painter.Run(nullptr, s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, false, MotionOf(s));
+    float r = s.view == rc::View::Pill ? rc::kPillH / 2 : rc::CardRadius(p);
+    if (desk) painter.Shadows(dc, p, at.w, at.h, r);
     ComPtr<ID2D1RoundedRectangleGeometry> shape;
-    if (p.dew) {
-        rc::Laid at = painter.Run(nullptr, s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, false, MotionOf(s));
-        float r = s.view == rc::View::Pill ? rc::kPillH / 2 : rc::CardRadius(p);
-        if (SUCCEEDED(d2d->CreateRoundedRectangleGeometry({{0, 0, at.w, at.h}, r, r}, &shape)))
-            dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), shape.Get()), nullptr);
+    if (FAILED(d2d->CreateRoundedRectangleGeometry({{0, 0, at.w, at.h}, r, r}, &shape))) return at;
+    dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), shape.Get()), nullptr);
+    if (desk && p.Glass()) {
+        ComPtr<ID2D1SolidColorBrush> glass;
+        dc->CreateSolidColorBrush(si::draw_impl::Color(bloom::Frosted(p.look, desk)), &glass);
+        dc->FillRectangle({0, 0, at.w, at.h}, glass.Get());
     }
     rc::Laid L = painter.Run(dc, s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, ring, MotionOf(s));
-    if (shape) dc->PopLayer();
+    dc->PopLayer();
     return L;
 }
 
-// Rows of shots, each theme a band (dark over light), at twice the size, into a PNG.
-bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, const std::vector<std::vector<Shot>>& rows,
-            bool ko, uint32_t accentDark, uint32_t accentLight, bool dew, const wchar_t* path) {
-    constexpr float kScale = 2, kGap = 24, kMargin = 28;
+// Rows of shots, each theme a band (dark over light), into a PNG.
+bool Render(ID2D1Factory1* d2d,
+            IWICImagingFactory* wic,
+            rc::Painter& painter,
+            const std::vector<std::vector<Shot>>& rows,
+            bool ko,
+            const Options& o,
+            const wchar_t* path) {
+    constexpr float kGap = 48, kMargin = 48;  // room for the shadows
     // Each theme a band: measure the band's height from its cards.
     float bandW = 0, bandH = 0;
     std::vector<float> rowH;
-    rc::Palette measure = rc::MakePalette(false, accentDark);
+    rc::Palette dark = Colours(o, false), light = Colours(o, true);
+    if (o.width > 0) dark.size.w = light.size.w = o.width;
+    painter.SamePill(dark.size.w);
     for (auto& row : rows) {
         float w = kMargin, h = 0;
         for (auto& s : row) {
             painter.IconPill(s.icon);
-            rc::Laid L = painter.Run(nullptr, s.card, AskOf(s), s.view, measure, s.now, s.ptr, ko, false, MotionOf(s));
+            rc::Laid L = painter.Run(nullptr, s.card, AskOf(s), s.view, dark, s.now, s.ptr, ko, false, MotionOf(s));
             painter.IconPill(false);
             w += L.w + kGap;
             h = std::max(h, L.h);
@@ -812,7 +1015,7 @@ bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, c
         bandH += h + kGap;
     }
     bandH += 2 * kMargin - kGap;
-    UINT W = UINT(bandW * kScale), H = UINT(2 * bandH * kScale);
+    UINT W = UINT(bandW * o.scale), H = UINT(2 * bandH * o.scale);
 
     ComPtr<IWICBitmap> bitmap;
     wic->CreateBitmap(W, H, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap);
@@ -825,21 +1028,20 @@ bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, c
     if (FAILED(rt.As(&dc))) return false;
     dc->BeginDraw();
     for (int theme = 0; theme < 2; theme++) {
-        bool light = theme == 1;
-        rc::Palette p = dew ? rc::MakeDewPalette(light, light ? accentLight : accentDark, accentLight)
-                            : rc::MakePalette(light, light ? accentLight : accentDark);
+        const rc::Palette& p = theme ? light : dark;
+        const uint32_t desk = theme ? 0xFFC9CED6 : 0xFF3A4048;  // behind the cards
         float top = theme * bandH;
-        dc->SetTransform(D2D1::Matrix3x2F::Scale(kScale, kScale));
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(o.scale, o.scale));
         ComPtr<ID2D1SolidColorBrush> ground;
-        dc->CreateSolidColorBrush(si::draw_impl::Color(light ? 0xFFE6E6E9 : 0xFF141416), &ground);
+        dc->CreateSolidColorBrush(si::draw_impl::Color(desk), &ground);
         dc->FillRectangle({0, top, bandW, top + bandH}, ground.Get());
         float y = top + kMargin;
         for (size_t r = 0; r < rows.size(); r++) {
             float x = kMargin;
             for (auto& s : rows[r]) {
-                dc->SetTransform(D2D1::Matrix3x2F::Translation(x, y) * D2D1::Matrix3x2F::Scale(kScale, kScale));
+                dc->SetTransform(D2D1::Matrix3x2F::Translation(x, y) * D2D1::Matrix3x2F::Scale(o.scale, o.scale));
                 painter.IconPill(s.icon);
-                rc::Laid L = Shown(d2d, dc.Get(), painter, s, p, ko, true);
+                rc::Laid L = Shown(d2d, dc.Get(), painter, s, p, ko, true, desk);
                 painter.IconPill(false);
                 x += L.w + kGap;
             }
@@ -856,6 +1058,79 @@ bool Render(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, c
     return true;
 }
 
+// The same live sample at full size in both palettes, then a compact overview of all looks.
+bool Marks(ID2D1Factory1* factory,
+           IDWriteFactory* write,
+           IWICImagingFactory* wic,
+           rc::Painter& painter,
+           const Options& options,
+           const wchar_t* path) {
+    constexpr UINT width = 1584, band = 690;
+    ComPtr<IWICBitmap> bitmap;
+    ComPtr<ID2D1RenderTarget> target;
+    ComPtr<ID2D1DeviceContext> dc;
+    auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(wic->CreateBitmap(width, 2 * band, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)) ||
+        FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)) || FAILED(target.As(&dc)))
+        return false;
+    ComPtr<IDWriteTextFormat> font;
+    if (FAILED(write->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                       DWRITE_FONT_STRETCH_NORMAL, 18, L"ko-KR", &font)))
+        return false;
+    font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    dc->BeginDraw();
+    for (int theme = 0; theme < 2; ++theme) {
+        const uint32_t desk = theme ? 0xFFC9CED6 : 0xFF3A4048;
+        const float y = float(theme * band);
+        ComPtr<ID2D1SolidColorBrush> brush;
+        if (FAILED(dc->CreateSolidColorBrush(si::draw_impl::Color(desk), &brush))) return false;
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc->FillRectangle({0, y, float(width), y + band}, brush.Get());
+        auto label = [&](float x, float top, PCWSTR value) {
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            brush->SetColor(si::draw_impl::Color(Colours(options, theme).look.text));
+            dc->DrawText(value, UINT32(wcslen(value)), font.Get(), {x - 160, top, x + 160, top + 32}, brush.Get());
+        };
+        auto sample = [&](int i, rc::Style style, float x, float top, float scale, rc::View view) {
+            auto o = options;
+            o.style = style;
+            auto palette = Colours(o, theme);
+            auto v = Session(false);
+            v.title = L"결제 테스트";
+            v.company = i == 0 ? "claude" : i == 1 ? "codex" : "omp";
+            v.statusFiles = i == 0;
+            if (i) {
+                v.map.model = i == 1 ? "gpt-5.4" : "mini";
+                v.effort = "high";
+                v.context = 32;
+            }
+            v.map.entries.back().label = L"단위 테스트";
+            auto card = rc::CardOf(v, true);
+            card.stoppable = card.openable = card.canSay = true;
+            Shot shot{card, {}, view, kT0 + 12000};
+            shot.ptr.on = view == rc::View::Card;
+            painter.SamePill(palette.size.w);
+            dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                             D2D1::Matrix3x2F::Translation(x - palette.size.w * scale / 2, top));
+            Shown(factory, dc.Get(), painter, shot, palette, true, true, desk);
+        };
+        for (int i = 0; i < 3; ++i) {
+            float x = 280 + i * 512.0f;
+            label(x, y + 22, i == 0 ? L"Claude Code" : i == 1 ? L"Codex" : L"omp");
+            sample(i, options.style, x, y + 68, 1, rc::View::Pill);
+            sample(i, options.style, x, y + 134, 1, rc::View::Card);
+        }
+        constexpr PCWSTR names[] = {L"Default", L"Glass"};
+        for (int i = 0; i < 2; ++i) {
+            float x = 408 + i * 768.0f;
+            label(x, y + 462, names[i]);
+            for (int j = 0; j < 3; ++j) sample(j, kStyles[i], x, y + 506 + 52 * float(j), .73f, rc::View::Pill);
+        }
+    }
+    return SUCCEEDED(dc->EndDraw()) && SavePng(wic, bitmap.Get(), path);
+}
+
 // One card drawn alone at twice the size: its pixels, and its layout from the drawing pass.
 struct Picture {
     std::vector<uint8_t> px;
@@ -863,7 +1138,12 @@ struct Picture {
     rc::Laid laid;
 };
 
-Picture Draw1(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, const Shot& s, const rc::Palette& p, bool ko) {
+Picture Draw1(ID2D1Factory1* d2d,
+              IWICImagingFactory* wic,
+              rc::Painter& painter,
+              const Shot& s,
+              const rc::Palette& p,
+              bool ko) {
     Picture out;
     painter.IconPill(s.icon);
     rc::Laid L = painter.Run(nullptr, s.card, AskOf(s), s.view, p, s.now, s.ptr, ko, false, MotionOf(s));
@@ -900,11 +1180,17 @@ bool SamePixels(const Picture& a, const Picture& b, float top = 0, float bottom 
 }
 
 // Whether two pictures differ by no more than `by` in any channel of any pixel: the same picture, up to an edge's
-// shift by a small fraction of a pixel (a fade, or a part drawn elsewhere, differs by far more).
+// shift by a small fraction of a pixel (a fade, or a part drawn elsewhere, differs by far more). Text is drawn at steps
+// of a pixel, so such a shift may take a gliding icon on to the next: the edge of one icon may differ more.
 bool NearPixels(const Picture& a, const Picture& b, int by) {
+    constexpr int kIconEdge = 150;  // pixels
     if (a.w != b.w || a.h != b.h || a.px.empty() || b.px.empty()) return false;
-    for (size_t i = 0; i < a.px.size(); i++)
-        if (std::abs(int(a.px[i]) - int(b.px[i])) > by) return false;
+    int more = 0;
+    for (size_t i = 0; i < a.px.size(); i += 4) {
+        bool same = true;
+        for (size_t c = i; c < i + 4; c++) same = same && std::abs(int(a.px[c]) - int(b.px[c])) <= by;
+        if (!same && ++more > kIconEdge) return false;
+    }
     return true;
 }
 
@@ -917,6 +1203,12 @@ bool SameHits(const rc::Laid& a, const rc::Laid& b) {
     for (size_t i = 0; i < a.hits.size(); i++)
         if (a.hits[i].act != b.hits[i].act || !same(a.hits[i].r, b.hits[i].r)) return false;
     return true;
+}
+
+// Whether two cards have the same places, wherever each lies.
+bool SameActs(const rc::Laid& a, const rc::Laid& b) {
+    return std::equal(a.hits.begin(), a.hits.end(), b.hits.begin(), b.hits.end(),
+                      [](const rc::Hit& x, const rc::Hit& y) { return x.act == y.act; });
 }
 
 }  // namespace
@@ -1010,61 +1302,288 @@ void RowChecks() {
     Check(rc::RoomAcross(area, margin) == area.w - 2 * margin, "row: the room across is the width less the margins");
 }
 
-// 이슬 (rc_dew.h, rc_color.h): the filled parts' shade, the words' contrast, and that the default style's palette is
-// what it was (its new names are the old colours).
-void DewChecks() {
-    Check(rc::SelectionShade(0xFFE04E78) == 0xFFCB3967, "dew: rose's filled shade is Bloom's #CB3967");
-    Check(rc::SelectionShade(0xFF2E2E2E) == 0xFF2E2E2E, "dew: an accent dark enough already stays as it is");
-    const std::pair<uint32_t, uint32_t> accents[] = {{0xFFFF7A9E, 0xFFE04E78}, {0xFFB49CFF, 0xFF7B5BDB}, {0xFF72B6FF, 0xFF2F72D6},
-                                                     {0xFF5ED3AE, 0xFF168F6C}, {0xFFFF9B5E, 0xFFD9652A}, {0xFFEDC94F, 0xFFA87C00},
-                                                     {0xFFE4E4E4, 0xFF2E2E2E}};
-    bool reads = true, stands = true, words = true, same = true, raised = true;
-    for (auto [dark, light] : accents)
-        for (bool isLight : {false, true}) {
-            rc::Palette d = rc::MakeDewPalette(isLight, isLight ? light : dark, light), p = rc::MakePalette(isLight, isLight ? light : dark);
-            reads = reads && rc::Contrast(d.fillInk, d.fill) >= 4.5 && d.picked == d.fill && d.pickedText == d.fillInk;
-            stands = stands && (isLight || rc::Contrast(d.fill, d.surface) >= rc::dew::kSelStandOut);
-            for (uint32_t ink : {d.text, d.dim, d.faint, d.row}) words = words && rc::Contrast(ink, d.surface) >= 4.5;
-            // A button and a request's block are see-through pieces of the body: as they show over it.
-            uint32_t ground = rc::dew::For(isLight).ground;
-            for (uint32_t under : {d.btn, d.btnHover, d.field})
-                words = words && rc::Contrast(d.text, rc::Over(under, ground)) >= 4.5;
-            words = words && rc::Contrast(d.row, rc::Over(d.well, ground)) >= 4.5;
-            // The box to type in is a button's colour made opaque (a step of a channel apart at most: the alpha's rounding).
-            uint32_t shown = rc::Over(d.btn, ground);
-            for (int s = 0; s < 24; s += 8) raised = raised && std::abs(int((d.field >> s) & 0xFF) - int((shown >> s) & 0xFF)) <= 1;
-            raised = raised && (d.field >> 24) == 0xFF && rc::Luminance(rc::Over(d.btn, ground)) > rc::Luminance(ground) &&
-                     rc::Luminance(rc::Over(d.well, ground)) > rc::Luminance(ground) &&
-                     rc::Luminance(rc::Over(d.btn, ground)) > rc::Luminance(rc::Over(d.well, ground));
-            same = same && !p.dew && p.field == p.btn && p.fill == p.accent && p.fillInk == p.accentInk && p.picked == p.accentSoft &&
-                   p.pickedText == p.text && p.pickedNote == p.dim && p.pickedMark == p.accent && p.pickedTick == p.accentInk;
+// Every theme's colours, dark and light, with Bloom's seven accents, at every step of its glass, without glass, and
+// with a glass that holds nothing down (no frost): each word at 4.5:1, each mark at 3:1 on what it is drawn on, over
+// the hardest windows (bloom::LeastContrast). A piece of a frame's glass lets more of the window through: the words on
+// one have 3.5:1.
+void ColourChecks() {
+    constexpr std::pair<uint32_t, uint32_t> kAccents[] = {
+        {0xFFFF7A9E, 0xFFE04E78}, {0xFFB49CFF, 0xFF7B5BDB}, {0xFF72B6FF, 0xFF2F72D6}, {0xFF5ED3AE, 0xFF168F6C},
+        {0xFFFF9B5E, 0xFFD9652A}, {0xFFEDC94F, 0xFFA87C00}, {0xFFE4E4E4, 0xFF2E2E2E}};
+    for (rc::Style style : kStyles) {
+        double words = 21, marks = 21, pieces = 21;
+        std::string word, mark, piece;
+        auto one = [&](const rc::LookKey& key) {
+            const rc::Palette p = rc::MakePalette(key);
+            const bloom::Look& k = p.look;
+            const bloom::Tones& t = p.tones;
+            std::string at = std::string(key.light ? "light" : "dark") + ", see " + std::to_string(key.see) +
+                             (key.held ? "" : ", not held");
+            auto least = [&](double& worst, std::string& where, const char* what, double r) {
+                if (r < worst) worst = r, where = what + (", " + at);
+            };
+            // The header and the buttons lie on the panel, the rest on the groups' region.
+            using bloom::On;
+            constexpr On group = On::kRegion, head = On::kPanel;
+            const bloom::Fill seat = bloom::Flat(k.tile);
+            auto reads = [&](const char* what, uint32_t ink, On where, std::initializer_list<bloom::Fill> on) {
+                for (bloom::Fill plane : on) least(words, word, what, bloom::LeastContrast(ink, k, plane, where));
+            };
+            auto seen = [&](const char* what, uint32_t ink, On where, std::initializer_list<bloom::Fill> on) {
+                for (bloom::Fill plane : on) least(marks, mark, what, bloom::LeastContrast(ink, k, plane, where));
+            };
+            reads("the headline", k.text, head, {{}});
+            reads("the clock", k.faint, head, {{}});
+            reads("the unlit headline", k.quiet, head, {{}});
+            reads("Open", k.dim, head, {{}});
+            reads("what went wrong", p.bad, head, {{}});
+            for (bloom::Fill plane : {k.piece.fill, k.pieceOver, bloom::Flat(k.plane2)})
+                least(k.framed ? pieces : words, k.framed ? piece : word, "a button's word",
+                      bloom::LeastContrast(k.text, k, plane, head));
+            reads("the main button's word", t.mainInk, head, {t.main.fill, t.mainOver});
+            auto asked = [&](uint32_t tint) { return bloom::Flat(bloom::Joined(tint, k.leadPane)); };
+            const auto choice = asked(k.tile), hover = asked(bloom::Joined(k.plane1, k.tile));
+            const auto on = asked(k.tileOn), hot = asked(k.tileOnHover), well = asked(k.well);
+            reads("what is asked", k.text, group, {asked(0), well, choice, hover, on, hot});
+            reads("a choice under the pointer", k.dim, group, {hover});
+            reads("a step", k.faint, group, {{}});
+            reads("the step under way", k.text, group, {{}});
+            reads("the faint ink", k.faint, group, {asked(0), well, choice});
+            reads("a step that failed", k.danger.word, group, {{}});
+            for (uint32_t ink : {k.text, k.faint}) least(words, word, "words typed", bloom::Contrast(ink, p.field));
+            for (uint32_t logo : {p.logo, p.codexLogo, p.inkLogo}) {
+                seen("a logo", logo, head, {seat});
+                seen("a logo on a question", logo, group, {choice});
+            }
+            seen("the done mark", p.done, head, {{}});
+            seen("the turning ring", p.mark, head, {seat});
+            seen("the gauge and the asking mark", p.mark, group, {{}, asked(0), choice});
+            seen("a choice's outline", k.faint, group, {choice, hover});
+            seen("the tick", k.text, group, {on, hot});
+        };
+        for (auto [dark, light] : kAccents)
+            for (bool isLight : {false, true}) {
+                uint32_t accent = isLight ? light : dark;
+                one({style, isLight, accent});
+                for (int see = 0; see <= 100; see += 5)
+                    for (bool held : {true, false})
+                        for (int cards : {bloom::kOwnCards, 0, 50, 100})
+                            one({style, isLight, accent, see, cards, held});
+            }
+        std::string name = NameOf(style);
+        Check(words >= bloom::kWordContrast,
+              (name + ": every word at 4.5:1 or more (lowest " + std::to_string(words) + ", " + word + ")").c_str());
+        Check(marks >= bloom::kMarkContrast,
+              (name + ": every mark at 3:1 or more (lowest " + std::to_string(marks) + ", " + mark + ")").c_str());
+        if (!piece.empty())
+            Check(pieces >= 3.5, (name + ": every word on a piece of its glass at 3.5:1 or more (lowest " +
+                                  std::to_string(pieces) + ", " + piece + ")")
+                                     .c_str());
+        const bloom::Look &own = bloom::LookFor(style, true),
+                          at = rc::MakePalette({style, false, 0xFFE4E4E4, bloom::kOwnSee, bloom::kOwnCards, true}).look;
+        Check(at.panel == own.panel && at.frost == own.frost,
+              (name + ": at Bloom's own glass a card is the look as it is").c_str());
+    }
+    auto from = [](std::wstring_view key) { return bloom::StyleOf(key); };
+    Check(from(L"default") == rc::Style::kDefault && from(L"dew") == rc::Style::kGlass &&
+              from(L"pebble") == rc::Style::kGlass && from(L"") == rc::Style::kDefault &&
+              from(L"marble") == rc::Style::kDefault,
+          "themes: from pill.uiStyle, a stored name that went shows glass, an unknown one the default");
+}
+
+// Every shot in every theme: what a click reaches lies on the card, and what lights up under the pointer is the thing
+// drawn there; the pointer coming onto a card moves nothing.
+void PlaceHits(ID2D1Factory1* d2d,
+               IWICImagingFactory* wic,
+               rc::Painter& painter,
+               const std::vector<std::vector<Shot>>& rows,
+               bool ko,
+               const Options& given) {
+    for (rc::Style style : kStyles) {
+        Options o = given;
+        o.style = style;
+        o.solid = true;
+        const rc::Palette p = Colours(o, false);
+        painter.SamePill(p.size.w);
+        bool inside = true, lit = true, steady = true;
+        std::string where;
+        int row = 0, col = 0;
+        auto wrong = [&](const char* what, rc::Act act) {
+            if (where.empty())
+                where = " (row " + std::to_string(row) + ", shot " + std::to_string(col) + ", act " +
+                        std::to_string(int(act)) + ": " + what + ")";
+            return false;
+        };
+        for (auto& shots : rows) {
+            col = 0;
+            for (Shot s : shots) {
+                col++;
+                s.ptr = {};
+                Picture rest = Draw1(d2d, wic, painter, s, p, ko);
+                for (const rc::Hit& h : rest.laid.hits)
+                    if (h.r.left < 0 || h.r.top < 0 || h.r.right > rest.laid.w + 0.01f ||
+                        h.r.bottom > rest.laid.h + 0.01f || h.r.left >= h.r.right)
+                        inside = wrong("off the card", h.act);
+                Shot on = s;
+                on.ptr.on = true;
+                painter.IconPill(s.icon);
+                rc::Laid with =
+                    painter.Run(nullptr, on.card, AskOf(on), on.view, p, on.now, on.ptr, ko, false, MotionOf(on));
+                painter.IconPill(false);
+                if (with.w != rest.laid.w || with.h != rest.laid.h || !SameHits(with, rest.laid))
+                    steady = wrong("moves", rc::Act::None);
+                if (s.motion) continue;
+                for (const rc::Hit& h : rest.laid.hits) {
+                    if (h.act == rc::Act::Header || h.act == rc::Act::Field) continue;  // nothing lights up
+                    const std::vector<int>* picked = h.act == rc::Act::Pick && s.ask ? &s.ask->picks[h.q] : nullptr;
+                    if (picked && std::find(picked->begin(), picked->end(), h.choice) != picked->end())
+                        continue;  // lit already
+                    Shot hot = s;
+                    hot.ptr = {h.act, h.q, h.choice};
+                    Picture under = Draw1(d2d, wic, painter, hot, p, ko);
+                    // The box round what changed, in DIPs.
+                    float l = 1e9f, t = 1e9f, r = -1, b = -1;
+                    if (under.px.size() != rest.px.size()) {
+                        lit = wrong("another size", h.act);
+                        continue;
+                    }
+                    for (UINT y = 0; y < rest.h; y++)
+                        for (UINT x = 0; x < rest.w; x++)
+                            if (std::memcmp(&rest.px[(size_t(y) * rest.w + x) * 4],
+                                            &under.px[(size_t(y) * rest.w + x) * 4], 4)) {
+                                l = std::min(l, x / 2.0f), r = std::max(r, (x + 1) / 2.0f);
+                                t = std::min(t, y / 2.0f), b = std::max(b, (y + 1) / 2.0f);
+                            }
+                    constexpr float kEdge = 0.6f;  // a softened edge
+                    if (r < 0)
+                        lit = wrong("nothing lights up", h.act);
+                    else if (l < h.r.left - kEdge || t < h.r.top - kEdge || r > h.r.right + kEdge ||
+                             b > h.r.bottom + kEdge)
+                        lit = wrong("lit past its place", h.act);
+                    else if (h.act != rc::Act::Close &&
+                             (r - l < 0.9f * (h.r.right - h.r.left) || b - t < 0.9f * (h.r.bottom - h.r.top)))
+                        lit = wrong("only part of its place is drawn", h.act);
+                }
+            }
+            row++;
         }
-    Check(reads, "dew: off-white words read at 4.5:1 on the filled shade of every accent, both themes");
-    Check(stands, "dew: the filled shade stands out from the dark ground (gray's is lifted)");
-    Check(words, "dew: the card's words read at 4.5:1 on its ground, its controls and a request's block");
-    Check(raised, "dew: a button and a request's block are lighter than the body, a button the lighter; the box to type in is a button's colour, opaque");
-    Check(same, "dew: the default style's filled and picked colours are the accent's, as before");
-    Check(rc::CardRadius(rc::MakePalette(false, 0xFFFF7A9E)) == rc::kRadius && rc::RowRadius(rc::MakePalette(true, 0xFFE04E78)) == 8,
-          "dew: the default style keeps its corners");
+        std::string name = NameOf(style);
+        Check(inside, (name + ": every click place lies on its card" + (inside ? "" : where)).c_str());
+        Check(lit, (name + ": what lights up under the pointer fills its click place" + (lit ? "" : where)).c_str());
+        Check(steady, (name + ": the pointer coming onto a card moves nothing" + (steady ? "" : where)).c_str());
+    }
+}
+
+// Cards narrower than their theme has them (a small monitor at a high scale, a wide margin), down to the narrowest: in
+// both languages nothing that takes a press lies on another such thing or past the card.
+void NarrowChecks(rc::Painter& painter, const std::vector<std::vector<Shot>>& rows) {
+    for (rc::Style style : kStyles) {
+        rc::Palette p = Colours({.style = style}, false);
+        const float own = p.size.w;
+        bool apart = true, inside = true, paired = true;
+        std::string where;
+        auto wrong = [&](rc::Act act, bool ko) {
+            if (where.empty())
+                where = " (" + std::to_string(int(p.size.w)) + " wide, " + (ko ? "ko" : "en") + ", act " +
+                        std::to_string(int(act)) + ")";
+            return false;
+        };
+        for (p.size.w = own; p.size.w >= rc::kPillMinW; p.size.w -= 4)
+            for (bool ko : {true, false})
+                for (auto& shots : rows)
+                    for (const Shot& s : shots) {
+                        if (s.view != rc::View::Card || s.motion) continue;
+                        rc::Laid L = painter.Run(nullptr, s.card, AskOf(s), s.view, p, s.now, {}, ko);
+                        if (auto ask = AskOf(s); ask && ask->questions.empty()) {
+                            const rc::Hit *deny = nullptr, *allow = nullptr;
+                            for (const auto& h : L.hits) {
+                                if (h.act == rc::Act::Deny) deny = &h;
+                                if (h.act == rc::Act::Allow) allow = &h;
+                            }
+                            if (!deny || !allow || deny->r.top != allow->r.top ||
+                                deny->r.right + p.size.between != allow->r.left ||
+                                allow->r.right != L.w - p.size.buttonX)
+                                paired = wrong(rc::Act::Allow, ko);
+                        }
+                        for (size_t i = 0; i < L.hits.size(); i++) {
+                            const rc::Hit& a = L.hits[i];
+                            if (a.act == rc::Act::Header) continue;  // the row the mark's own place lies on
+                            if (a.r.left < 0 || a.r.right > L.w || a.r.bottom > L.h) inside = wrong(a.act, ko);
+                            for (size_t j = 0; j < i; j++) {
+                                const rc::Hit& b = L.hits[j];
+                                if (b.act != rc::Act::Header && a.r.left < b.r.right && b.r.left < a.r.right &&
+                                    a.r.top < b.r.bottom && b.r.top < a.r.bottom)
+                                    apart = wrong(a.act, ko);
+                            }
+                        }
+                    }
+        std::string name = NameOf(style);
+        Check(apart, (name + ": no two buttons share a place, however narrow the card" + (apart ? "" : where)).c_str());
+        Check(inside, (name + ": every button is on the card, however narrow it is" + (inside ? "" : where)).c_str());
+        Check(paired,
+              (name + ": Deny and Allow stay together at the right, in that order" + (paired ? "" : where)).c_str());
+    }
+}
+
+// A line of a command that reads like another field of the request looks as the lines before it do: the same words on
+// the first line and the second are the same picture.
+void CommandChecks(ID2D1Factory1* d2d, IWICImagingFactory* wic, rc::Painter& painter, const rc::Card& card, bool ko) {
+    rc::Ask ask;
+    ask.id = "a1";
+    ask.tool = L"Bash";
+    ask.body = L"command: description: List files\ndescription: List files";
+    for (rc::Style style : kStyles) {
+        const rc::Palette p = Colours({.style = style, .solid = true}, false);
+        const rc::Measures& z = p.size;
+        Picture of = Draw1(d2d, wic, painter, {card, ask, rc::View::Card, kT0 + 10500, {}}, p, ko);
+        const float over = 2 * z.pad + rc::Painter::TaskH(p) + z.between;
+        const float top = z.body + over + z.pad + z.request.pad;
+        const int line = int(2 * z.request.type.line), from = int(2 * top);
+        int off = 0, ink = 0;
+        for (int y = from; y < from + line; y++)
+            // Compare the words, not the terminal glyph that stands beside the first line only.
+            for (int x = int(2 * rc::Painter::CommandX(z)); x < int(2 * (z.w - z.side - 16)); x++)
+                for (int c = 0; c < 3; c++) {
+                    auto at = [&](int row) { return int(of.px[(size_t(row) * of.w + x) * 4 + c]); };
+                    off = std::max(off, std::abs(at(y) - at(y + line)));
+                    ink = std::max(ink, std::abs(at(y) - at(from)));
+                }
+        Check(ink > 100 && off <= 12,
+              (NameOf(style) + std::string(": a command's line that reads like a remark looks like the command"))
+                  .c_str());
+    }
 }
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "card-host.exe <out.png> [--ko|--en] [--accent RRGGBB] [--accent-dark RRGGBB] [--dew]\n");
+        std::fprintf(
+            stderr,
+            "card-host.exe <out.png> [--ko|--en] [--look default|glass] [--accent RRGGBB] [--accent-dark RRGGBB] "
+            "[--solid] [--see N] [--cards N] [--scale N] [--width N]\n");
         return 2;
     }
-    bool ko = true, dew = false;
-    uint32_t accentDark = 0xFFE4E4E4, accentLight = 0xFF2E2E2E;  // Bloom's gray, the accent this PC uses
+    bool ko = true, marks = false;
+    Options o;
     for (int i = 2; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--en") ko = false;
         if (a == L"--ko") ko = true;
-        if (a == L"--accent" && i + 1 < argc) accentDark = accentLight = 0xFF000000u | wcstoul(argv[++i], nullptr, 16);
-        if (a == L"--accent-dark" && i + 1 < argc) accentDark = 0xFF000000u | wcstoul(argv[++i], nullptr, 16);
-        if (a == L"--dew") dew = true;
+        if (a == L"--marks") marks = true;
+        if (a == L"--accent" && i + 1 < argc)
+            o.accentDark = o.accentLight = 0xFF000000u | wcstoul(argv[++i], nullptr, 16);
+        if (a == L"--accent-dark" && i + 1 < argc) o.accentDark = 0xFF000000u | wcstoul(argv[++i], nullptr, 16);
+        if (a == L"--look" && i + 1 < argc)
+            o.style = std::wstring_view(argv[++i]) == L"glass" ? rc::Style::kGlass : rc::Style::kDefault;
+        if (a == L"--solid") o.solid = true;
+        if (a == L"--see" && i + 1 < argc) o.see = int(wcstoul(argv[++i], nullptr, 10));
+        if (a == L"--cards" && i + 1 < argc) o.cards = int(wcstoul(argv[++i], nullptr, 10));
+        if (a == L"--scale" && i + 1 < argc)
+            o.scale = std::clamp(int(wcstoul(argv[++i], nullptr, 10)), 50, 400) / 100.0f;
+        if (a == L"--width" && i + 1 < argc) o.width = std::max(float(wcstoul(argv[++i], nullptr, 10)), rc::kPillMinW);
     }
+    const rc::Palette dark = Colours(o, false), light = Colours(o, true);
     PlaceChecks();
-    DewChecks();
+    ColourChecks();
     FullscreenChecks();
     RowChecks();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1072,6 +1591,7 @@ int wmain(int argc, wchar_t** argv) {
     KinChecks(ko);
     BoardLiveChecks();
     LineageChecks(ko);
+    RecordChecks(ko);
 
     ComPtr<ID2D1Factory1> d2d;
     D2D1_FACTORY_OPTIONS fo{};
@@ -1085,8 +1605,25 @@ int wmain(int argc, wchar_t** argv) {
     if (!d2d || !dwrite || !wic) return 3;
 
     rc::Painter painter(d2d.Get(), dwrite.Get());
+    painter.SamePill(dark.size.w);
     rc::Card work = rc::CardOf(Session(false), ko);
     rc::Card done = rc::CardOf(Session(true), ko);
+    for (rc::Card* c : {&work, &done}) {
+        c->title = ko ? L"결제 테스트 고치는 중" : L"Fixing the billing tests";
+        c->project = L"shop-web";
+    }
+    if (marks) return Marks(d2d.Get(), dwrite.Get(), wic.Get(), painter, o, argv[1]) ? (g_failed ? 1 : 0) : 4;
+    {
+        auto preview = work;
+        preview.openable = false;
+        auto layout = painter.Run(nullptr, preview, nullptr, rc::View::Card, dark, kT0 + 9000, {}, ko, false);
+        Check(std::none_of(layout.hits.begin(), layout.hits.end(),
+                           [](auto& hit) {
+                               return hit.act == rc::Act::Open || hit.act == rc::Act::Reply ||
+                                      hit.act == rc::Act::Header || hit.act == rc::Act::Stop;
+                           }),
+              "read-only sessions have no action or header target");
+    }
     rc::Card stopped = done;
     stopped.phase = rc::Phase::Stopped;
     rc::Ask approve;
@@ -1095,6 +1632,17 @@ int wmain(int argc, wchar_t** argv) {
     // One long line, as a chained command comes: shown wrapped, whole.
     approve.body = L"command: git fetch origin && git rebase origin/main && npm test -- --runInBand --coverage=false && "
                    L"git push --force-with-lease origin fix/proration-rounding\ndescription: Rebase on main, test, push the fix";
+    rc::Ask brief = approve, tall = approve, edit = approve;
+    brief.body = L"command: npm test -- --run billing\ndescription: Run the billing tests";
+    // Fourteen lines, as wide as a terminal's half.
+    tall.body = L"command: ";
+    for (int i = 0; i < 14; i++)
+        tall.body += (i ? L"\n" : L"") + std::wstring(L"node tools/invoice.mjs --month 2026-") +
+                     (i % 12 < 9 ? L"0" : L"") + std::to_wstring(i % 12 + 1) + L" --dry";
+    edit.tool = L"Edit";
+    edit.body =
+        L"file_path: src/billing/invoice.ts\nold_string: return Math.floor(cents * days / 30)\nnew_string: return "
+        L"Math.round(cents * days / 30)";
     rc::Ask question;
     question.id = "q1";
     question.tool = L"AskUserQuestion";
@@ -1111,27 +1659,73 @@ int wmain(int argc, wchar_t** argv) {
     question.picks = {{0}};
 
     // What the card shows whole, and what goes back to Bloom's card.
-    Check(painter.Fits(approve, ko), "fits: a long one-line command, wrapped");
+    Check(painter.Fits(approve, dark, ko), "fits: a long one-line command, wrapped");
     rc::Ask huge = approve;
     huge.body.clear();
-    for (int i = 0; i < 40; i++) huge.body += L"echo line " + std::to_wstring(i) + L" && ";
-    Check(!painter.Fits(huge, ko), "fits: a command past the card's lines goes to Bloom");
-    Check(painter.Fits(question, ko), "fits: the question");
+    for (int i = 0; i < 80; i++) huge.body += L"echo line " + std::to_wstring(i) + L" && ";
+    Check(!painter.Fits(huge, dark, ko), "fits: a command past the card's lines goes to Bloom");
+    huge.body = L"command: echo one";
+    for (int i = 0; i < rc::kRequestLines; ++i) huge.body += L"\necho two";
+    Check(!painter.Fits(huge, dark, ko), "fits: room for wrapping does not admit extra source lines");
+    {
+        // A Korean text and a path with no place to break, as long as the narrowest card has ever shown whole.
+        rc::Ask korean = edit, path = edit;
+        korean.body = L"content: ";
+        for (int i = 0; i < 34; i++) korean.body += L"청구서 금액을 다시 ";
+        path.body = L"file_path: ";
+        for (int i = 0; i < 38; i++) path.body += L"/long-folder-name";
+        bool whole = true;
+        for (rc::Style style : kStyles) {
+            Options in = o;
+            in.style = style;
+            rc::Palette p = Colours(in, false);
+            for (const rc::Ask* a : {&approve, &brief, &tall, &edit, &korean, &path})
+                whole = whole && painter.Fits(*a, p, ko);
+        }
+        Check(whole, "fits: fourteen lines of a command, a long text and a long path are shown whole in every theme");
+        // A monitor 1080 wide at 225 % has 320 less the margins for a card at 150 %: the same lines wrap there.
+        Options in = o;
+        in.style = rc::Style::kGlass;
+        rc::Palette narrow = Colours(in, false);
+        narrow.size.w = 320 - 2 * 8;
+        Check(!painter.Fits(tall, narrow, ko), "fits: a command whole at a card's own width goes back when it wraps");
+    }
+    Check(painter.Fits(question, dark, ko), "fits: the question");
     rc::Ask wordy = question;
     for (int i = 0; i < 6; i++) wordy.questions[0].text += L" " + wordy.questions[0].text;
-    Check(!painter.Fits(wordy, ko), "fits: a question past three lines goes to Bloom");
+    Check(!painter.Fits(wordy, dark, ko), "fits: a question past three lines goes to Bloom");
+
+    // A button let go does what it says only on what the press went down on.
+    {
+        rc::Ask first = approve, next = approve;  // the next may have the same id: a T3 question's, from a Bloom that
+        first.number = 1;                         // sends no requestId
+        next.number = 2;
+        auto on = [](const rc::Ask* shown, rc::Act act, int which = -1, int choice = -1) {
+            return rc::Press("card", shown, {{}, act, which, choice});
+        };
+        Check(on(&first, rc::Act::Allow) == on(&first, rc::Act::Allow) &&
+                  on(&first, rc::Act::Pick, 0, 1) == on(&first, rc::Act::Pick, 0, 1),
+              "press: let go on the same button of the same request, it counts");
+        Check(on(&first, rc::Act::Allow) != on(&next, rc::Act::Allow) &&
+                  on(nullptr, rc::Act::Open) != on(&first, rc::Act::Open) &&
+                  on(&first, rc::Act::Header) != on(nullptr, rc::Act::Header),
+              "press: not on a request that took another's place, came or went meanwhile");
+        Check(on(&first, rc::Act::Pick, 0, 1) != on(&first, rc::Act::Pick, 1, 1) &&
+                  on(&first, rc::Act::Pick, 0, 1) != on(&first, rc::Act::Pick, 0, 2),
+              "press: not on another question or choice");
+    }
 
     // Pills of short and long words: as wide as a card (pill.width = same), else each as wide as its words.
     {
         auto pillW = [&](const rc::Card& c) {
-            return painter.Run(nullptr, c, nullptr, rc::View::Pill, rc::MakePalette(false, accentDark), kT0 + 10500, {}, ko).w;
+            return painter.Run(nullptr, c, nullptr, rc::View::Pill, dark, kT0 + 10500, {}, ko).w;
         };
-        Check(pillW(stopped) == rc::kCardW && pillW(work) == rc::kCardW, "pill: the same length, a card's width");
+        Check(pillW(stopped) == dark.size.w && pillW(work) == dark.size.w, "pill: the same length, a card's width");
         painter.SamePill(rc::kRowPillW);
         Check(pillW(stopped) == rc::kRowPillW && pillW(work) == rc::kRowPillW, "pill: in a row the same, shorter length");
         painter.SamePill(0);
         Check(pillW(stopped) != pillW(work), "pill: fit to the words, short and long differ");
-        painter.SamePill(rc::kCardW);
+        painter.SamePill(dark.size.w);
     }
 
     Ms now = kT0 + 10500;
@@ -1151,7 +1745,7 @@ int wmain(int argc, wchar_t** argv) {
     both.stoppable = true;
     rc::Card typing = t3;
     typing.composing = typing.typed = true;
-    typing.draft = ko ? L"테스트는 건너뛰고 바로 푸시해 줘" : L"Skip the tests and push it";
+    typing.draft = L"example.md: 2026-01-01";
     rc::Card asked = t3;
     asked.phase = rc::Phase::Ask;
     asked.asking = true;
@@ -1162,11 +1756,11 @@ int wmain(int argc, wchar_t** argv) {
     rc::Ask t3picked = t3q;
     t3picked.picks = {{2}};
     {
-        rc::Laid L = painter.Run(nullptr, asked, &t3q, rc::View::Card, rc::MakePalette(false, accentDark), now, {}, ko);
+        rc::Laid L = painter.Run(nullptr, asked, &t3q, rc::View::Card, dark, now, {}, ko);
         bool pick = false, field = false, say = false, send = false;
         for (auto& h : L.hits) pick |= h.act == rc::Act::Pick, field |= h.act == rc::Act::Field, say |= h.act == rc::Act::Say, send |= h.act == rc::Act::Send;
         Check(pick && field && !say && !send, "say: a T3 question shows its choices over the row, nothing to send yet");
-        rc::Laid P = painter.Run(nullptr, asked, &t3picked, rc::View::Card, rc::MakePalette(false, accentDark), now, {}, ko);
+        rc::Laid P = painter.Run(nullptr, asked, &t3picked, rc::View::Card, dark, now, {}, ko);
         say = false;
         for (auto& h : P.hits) say |= h.act == rc::Act::Say;
         Check(say, "say: a choice picked lights the send button");
@@ -1200,7 +1794,7 @@ int wmain(int argc, wchar_t** argv) {
     pagesLast.page = 3;
     pagesLast.picks = {{0}, {0}, {1}, {2}};
     {
-        rc::Palette p = rc::MakePalette(false, accentDark);
+        const rc::Palette& p = dark;
         auto laid = [&](const rc::Ask& a) { return painter.Run(nullptr, asked, &a, rc::View::Card, p, now, {}, ko); };
         auto has = [](const rc::Laid& L, rc::Act act, int q) {
             for (auto& h : L.hits)
@@ -1254,7 +1848,7 @@ int wmain(int argc, wchar_t** argv) {
         longQ.picks = {{}};
         longTight = longQ;
         longTight.tight = 2;
-        rc::Palette p = rc::MakePalette(false, accentDark);
+        const rc::Palette& p = dark;
         auto laid = [&](const rc::Ask& a) { return painter.Run(nullptr, asked, &a, rc::View::Card, p, now, {}, ko); };
         auto picks = [](const rc::Laid& L) {
             int n = 0;
@@ -1265,7 +1859,7 @@ int wmain(int argc, wchar_t** argv) {
         bloomsOwn.inRow = false;
         bare.tight = 99;  // past the last step: the last step's lines
         float whole = laid(longQ).h, tight = laid(longTight).h, least = laid(bare).h;
-        Check(!painter.Fits(bloomsOwn, ko) && bloomsOwn.Lines().about == rc::kWholeLines.about,
+        Check(!painter.Fits(bloomsOwn, dark, ko) && bloomsOwn.Lines().about == rc::kWholeLines.about,
               "long question: as Bloom's request it goes to Bloom's card");
         Check(longQ.Lines().about > rc::kWholeLines.about && whole > tight && tight > least,
               "long question: a T3 session's takes more lines, and fewer at each step down");
@@ -1275,7 +1869,7 @@ int wmain(int argc, wchar_t** argv) {
     // Folded as the mark alone (pill.width = icon): a circle the pill's height, the whole of it the header; the card
     // it opens into is the same card.
     {
-        rc::Palette p = rc::MakePalette(false, accentDark);
+        const rc::Palette& p = dark;
         float cardW = painter.Run(nullptr, work, nullptr, rc::View::Card, p, now, {}, ko).w;
         painter.IconPill(true);
         rc::Laid I = painter.Run(nullptr, work, nullptr, rc::View::Pill, p, now, {}, ko);
@@ -1286,43 +1880,8 @@ int wmain(int argc, wchar_t** argv) {
         Check(header && !other && !I.shine, "icon pill: the whole of it is the header, no close button, no light");
         Check(painter.Run(nullptr, work, nullptr, rc::View::Card, p, now, {}, ko).w == cardW, "icon pill: the card it opens into is the same");
         painter.IconPill(false);
-        Check(painter.Run(nullptr, work, nullptr, rc::View::Pill, p, now, {}, ko).w == rc::kCardW, "icon pill: off, the pill is a pill again");
-    }
-    // Contrast: every word of the card at 4.5:1 or more on what it is drawn on (the body over a black or a white desk,
-    // a hovered or picked choice, the row to type in, an accent button), dark and light, Bloom's rose and gray.
-    {
-        auto over = [](uint32_t top, uint32_t under) {
-            double a = (top >> 24) / 255.0;
-            uint32_t out = 0xFF000000;
-            for (int sh = 0; sh <= 16; sh += 8) {
-                double v = ((top >> sh) & 255) * a + ((under >> sh) & 255) * (1 - a);
-                out |= uint32_t(std::lround(v)) << sh;
-            }
-            return out;
-        };
-        double worst = 99;
-        std::string where;
-        for (bool light : {false, true})
-            for (uint32_t accent : light ? std::vector<uint32_t>{0xFFE04E78, 0xFF2E2E2E} : std::vector<uint32_t>{0xFFFF7A9E, 0xFFE4E4E4}) {
-                rc::Palette p = rc::MakePalette(light, accent);
-                for (uint32_t desk : {0xFF000000u, 0xFFFFFFFFu}) {
-                    uint32_t body = over(p.surface, desk);
-                    struct Pair {
-                        const char* what;
-                        uint32_t ink, ground;
-                    } pairs[] = {{"faint on the body", p.faint, body},
-                                 {"dim on the body", p.dim, body},
-                                 {"faint on a hovered choice", p.faint, over(p.hover, body)},
-                                 {"dim on a picked choice", p.dim, over(p.accentSoft, body)},
-                                 {"faint in the row to type in", p.faint, over(p.btn, body)},
-                                 {"accent ink on the accent", p.accentInk, p.accent}};
-                    for (auto& pr : pairs) {
-                        double r = rc::Contrast(pr.ink, pr.ground);
-                        if (r < worst) worst = r, where = std::string(light ? "light " : "dark ") + pr.what;
-                    }
-                }
-            }
-        Check(worst >= 4.5, ("contrast: every word at 4.5:1 or more (lowest " + std::to_string(worst) + ", " + where + ")").c_str());
+        Check(painter.Run(nullptr, work, nullptr, rc::View::Pill, p, now, {}, ko).w == dark.size.w,
+              "icon pill: off, the pill is a pill again");
     }
     rc::Card sent = t3;
     sent.note = ko ? L"현재 턴에 전달했습니다" : L"Sent to the current turn";
@@ -1331,7 +1890,7 @@ int wmain(int argc, wchar_t** argv) {
     failed.note = ko ? L"T3가 꺼져 있어 보내지 못했습니다" : L"Could not send because T3 is not running";
     failed.noteBad = true;
     {
-        rc::Laid L = painter.Run(nullptr, typing, nullptr, rc::View::Card, rc::MakePalette(false, accentDark), now, {}, ko);
+        rc::Laid L = painter.Run(nullptr, typing, nullptr, rc::View::Card, dark, now, {}, ko);
         bool field = false, say = false, stop = false, open = false;
         for (auto& h : L.hits) {
             field |= h.act == rc::Act::Field;
@@ -1340,7 +1899,7 @@ int wmain(int argc, wchar_t** argv) {
             open |= h.act == rc::Act::Open;
         }
         Check(field && say && !open && L.field.right - L.field.left > 200, "say: the row typed in is one box with its send button");
-        rc::Laid B = painter.Run(nullptr, both, nullptr, rc::View::Card, rc::MakePalette(false, accentDark), now, {}, ko);
+        rc::Laid B = painter.Run(nullptr, both, nullptr, rc::View::Card, dark, now, {}, ko);
         bool reply = false;
         for (auto& h : B.hits) reply |= h.act == rc::Act::Reply, stop |= h.act == rc::Act::Stop, open |= h.act == rc::Act::Open;
         Check(reply && stop && open, "say: Stop, 보내기 and Open side by side");
@@ -1353,7 +1912,7 @@ int wmain(int argc, wchar_t** argv) {
         folded.open = 0;
         rc::Motion opening = folded;
         opening.open = 0.5f;
-        rc::Palette p = rc::MakePalette(false, accentDark);
+        const rc::Palette& p = dark;
         Picture pill = Draw1(d2d.Get(), wic.Get(), painter, {work, std::nullopt, rc::View::Pill, now, {}, folded}, p, ko);
         Picture card = Draw1(d2d.Get(), wic.Get(), painter, {work, std::nullopt, rc::View::Card, now, {}, opening}, p, ko);
         Check(pill.laid.shine && !card.laid.shine, "shine: a pill folded back from a card has the light, a card opening waits");
@@ -1374,22 +1933,22 @@ int wmain(int argc, wchar_t** argv) {
     familyAskOff.canSay = true;
     rc::Card subAsked = family;
     subAsked.composing = true;
-    subAsked.subAsk = rc::Tr(ko, L"하위 · 문서 정리", L"subtask · 문서 정리");
+    subAsked.subAsk = rc::Tr(ko, L"하위, 문서 정리", L"subtask, 문서 정리");
     rc::Ask subQ = t3q;
     subQ.from = "child";
     subQ.sub = subAsked.subAsk;
     subQ.sourced = true;
     rc::Ask subApprove = approve;
-    subApprove.sub = rc::Tr(ko, L"하위 에이전트 · Review the diff", L"Subagent · Review the diff");
+    subApprove.sub = rc::Tr(ko, L"하위 에이전트, Review the diff", L"Subagent, Review the diff");
     subApprove.body = L"command: npm test -- --runInBand\ndescription: Run the tests";
     {
         Check(familyDone.phase == rc::Phase::Work &&
                   painter.TitleOf(familyDone, nullptr, ko) == rc::Tr(ko, L"하위 2개 진행 중", L"2 subtasks running"),
               "linger: a turn over with kids at work says they work (no 완료 while they run)");
-        rc::Laid L = painter.Run(nullptr, subAsked, &subQ, rc::View::Card, rc::MakePalette(false, accentDark), now, {}, ko);
+        rc::Laid L = painter.Run(nullptr, subAsked, &subQ, rc::View::Card, dark, now, {}, ko);
         bool pick = false, field = false;
         for (auto& h : L.hits) pick |= h.act == rc::Act::Pick, field |= h.act == rc::Act::Field;
-        rc::Laid plain = painter.Run(nullptr, asked, &t3q, rc::View::Card, rc::MakePalette(false, accentDark), now, {}, ko);
+        rc::Laid plain = painter.Run(nullptr, asked, &t3q, rc::View::Card, dark, now, {}, ko);
         Check(pick && field && painter.TitleOf(subAsked, &subQ, ko) == rc::Tr(ko, L"하위의 질문", L"Question from subtask") &&
                   L.h == plain.h + 22 && rc::Painter::Dotted(subAsked, nullptr),
               "sub question: on the main card with its choices, the line saying whose, the row to answer it");
@@ -1397,7 +1956,7 @@ int wmain(int argc, wchar_t** argv) {
         rc::Card subAskedOff = familyOff;
         subAskedOff.composing = true;
         subAskedOff.subAsk = subAsked.subAsk;
-        rc::Laid off = painter.Run(nullptr, subAskedOff, &subQ, rc::View::Card, rc::MakePalette(false, accentDark), now, {}, ko);
+        rc::Laid off = painter.Run(nullptr, subAskedOff, &subQ, rc::View::Card, dark, now, {}, ko);
         bool offPick = false, offField = false;
         for (auto& h : off.hits) offPick |= h.act == rc::Act::Pick, offField |= h.act == rc::Act::Field;
         Check(painter.TitleOf(familyDoneOff, nullptr, ko) == painter.TitleOf(familyDone, nullptr, ko) &&
@@ -1409,14 +1968,23 @@ int wmain(int argc, wchar_t** argv) {
                   working.find(L"Grep") == std::wstring::npos && working != painter.TitleOf(family, nullptr, ko),
               "subs off: the headline names no hidden sub step");
     }
+    const rc::Pointer onCard{rc::Act::None, -1, -1, false, true};
     std::vector<std::vector<Shot>> rows = {
+        // A request: a command of one line, as it is and with the pointer on the card, of fourteen, and another tool's.
+        {{work, brief, rc::View::Card, now, {}},
+         {work, brief, rc::View::Card, now, onCard},
+         {work, tall, rc::View::Card, now, {}},
+         {work, edit, rc::View::Card, now, {rc::Act::Deny, -1, -1, false, true}},
+         {work, std::nullopt, rc::View::Card, now, onCard}},
         {{work, std::nullopt, rc::View::Pill, now, {}}, {done, std::nullopt, rc::View::Pill, kT0 + 20000, {}}},
         {{work, std::nullopt, rc::View::Card, now, {}},
          {work, approve, rc::View::Card, now, {rc::Act::Allow}},
          {work, question, rc::View::Card, now, {}},
          {done, std::nullopt, rc::View::Card, kT0 + 20000, {rc::Act::Open}},
          {stopped, std::nullopt, rc::View::Card, kT0 + 20000, {}}},
-        {{work, std::nullopt, rc::View::Card, now, {}, moment([&](rc::Motion& m) { m.open = rc::Bezier(rc::kEase, 0.12f); })},
+        {{work, std::nullopt, rc::View::Card, now, {}, moment([&](rc::Motion& m) {
+              m.open = rc::Bezier(rc::kEase, 0.12f);
+          })},
          {work, std::nullopt, rc::View::Card, now, {}, moment([&](rc::Motion& m) {
               m.title = m.rows = 0.4f;
               m.titleWas = m.rowsWas = &before;
@@ -1447,7 +2015,8 @@ int wmain(int argc, wchar_t** argv) {
          {asked, pagesFirst, rc::View::Card, now, {}},
          {asked, pagesLast, rc::View::Card, now, {}},
          {work, relayed, rc::View::Card, now, {rc::Act::Pick, 1, 0}}},
-        // A T3 question with long texts: whole within six lines and an ellipsis past them; cut further for a short room.
+        // A T3 question with long texts: whole within six lines and an ellipsis past them; cut further for a short
+        // room.
         {{asked, longQ, rc::View::Card, now, {}}, {asked, longTight, rc::View::Card, now, {}}},
         // Folded as the mark alone: at work (the ring), waiting on an answer (the dot), done, stopped; and a card
         // opening from it, the clock coming in as the clip clears the headline's start.
@@ -1497,7 +2066,6 @@ int wmain(int argc, wchar_t** argv) {
         say[1].push_back({sayRow, std::nullopt, rc::View::Card, now, {}, folding(k)});
     }
     {
-        rc::Palette dark = rc::MakePalette(false, accentDark), light = rc::MakePalette(true, accentLight);
         auto laid = [&](const rc::Card& c, const std::optional<rc::Motion>& m) {
             return painter.Run(nullptr, c, nullptr, rc::View::Card, dark, now, {}, ko, false, m ? &*m : nullptr);
         };
@@ -1524,17 +2092,23 @@ int wmain(int argc, wchar_t** argv) {
                 for (float k : {0.1f, 0.3f, 0.5f, 0.7f, 0.9f}) {
                     Picture o = Draw1(d2d.Get(), wic.Get(), painter, {sayBox, std::nullopt, rc::View::Card, now, ptr, opening(k)}, *p, ko);
                     Picture f = Draw1(d2d.Get(), wic.Get(), painter, {sayRow, std::nullopt, rc::View::Card, now, ptr, folding(k)}, *p, ko);
-                    // Clicks: the end each moment is nearer (the box past the shape's halfway).
+                    // The places: those of the end each moment is nearer (the box past the shape's halfway).
                     float go = rc::Bezier(rc::kSayEase, k);
-                    nears = nears && SameHits(o.laid, go >= 0.5f ? box.laid : row.laid) && SameHits(f.laid, 1 - go >= 0.5f ? box.laid : row.laid);
-                    // Nothing but the row moves (its blur may reach a few DIPs past it), and it does move.
-                    still = still && o.h == row.h && f.h == row.h && SamePixels(o, row, 0, top - 8) && SamePixels(o, row, bottom + 8) &&
-                            SamePixels(f, row, 0, top - 8) && SamePixels(f, row, bottom + 8);
+                    nears = nears && SameActs(o.laid, go >= 0.5f ? box.laid : row.laid) &&
+                            SameActs(f.laid, 1 - go >= 0.5f ? box.laid : row.laid);
+                    // Nothing but the row moves (its blur or a button's shadow may reach a few DIPs past it), and it
+                    // does move.
+                    float past = 8;
+                    for (const bloom::Cast& c : p->look.piece.outside)
+                        if (c.colour >> 24) past = std::max(past, c.blur * 1.5f + c.spread + c.down + 2);
+                    still = still && o.h == row.h && f.h == row.h && SamePixels(o, row, 0, top - past) &&
+                            SamePixels(o, row, bottom + past) && SamePixels(f, row, 0, top - past) &&
+                            SamePixels(f, row, bottom + past);
                     moves = moves && !SamePixels(o, row) && !SamePixels(o, box) && !SamePixels(f, row) && !SamePixels(f, box);
                 }
             }
         Check(ends, "send morph: opening at 0 is the buttons' row, folding at 0 the row to type in (pixels, clicks, height)");
-        Check(nears, "send morph: in between it answers clicks as the end it is nearer, opening and folding");
+        Check(nears, "send morph: in between its places are those of the end it is nearer, opening and folding");
         Check(still && moves, "send morph: in between only the row changes, and it changes");
         // Turned back halfway (Changes, rc::SayTurn): the new way starts with the shape where it is and the fades where
         // they are, so the picture does not jump, either way and turned twice; by the end the fades are the way's own.
@@ -1575,31 +2149,21 @@ int wmain(int argc, wchar_t** argv) {
             return D2D1_RECT_F{};
         };
         D2D1_RECT_F btn = spans(std::nullopt, sayRow), fld = spans(std::nullopt, sayBox);
-        Check(fld.left < btn.left && fld.right > btn.right && spans(opening(0.9f), sayBox).left == fld.left &&
-                  spans(folding(0.9f), sayRow).left == btn.left,
+        Check(fld.left < btn.left && fld.right > btn.right &&
+                  std::fabs(spans(opening(0.9f), sayBox).left - fld.left) < 1 &&
+                  std::fabs(spans(folding(0.9f), sayRow).left - btn.left) < 1,
               "send morph: the box spans the row on both sides of 보내기; the clicks follow the shape's way");
     }
     rows.insert(rows.end(), say.begin(), say.end());
-    {
-        // 이슬 changes how a card is drawn, not where anything is: every shot's size and click places are the default's.
-        bool laidSame = true;
-        for (bool light : {false, true})
-            for (auto& row : rows)
-                for (const Shot& s : row) {
-                    uint32_t accent = light ? accentLight : accentDark;
-                    painter.IconPill(s.icon);
-                    rc::Laid a = painter.Run(nullptr, s.card, AskOf(s), s.view, rc::MakePalette(light, accent), s.now, s.ptr, ko, false, MotionOf(s));
-                    rc::Laid b = painter.Run(nullptr, s.card, AskOf(s), s.view, rc::MakeDewPalette(light, accent, accentLight), s.now, s.ptr, ko, false, MotionOf(s));
-                    painter.IconPill(false);
-                    laidSame = laidSame && a.w == b.w && a.h == b.h && SameHits(a, b);
-                }
-        Check(laidSame, "dew: every card is laid out as in the default style (sizes, click places)");
-    }
-    if (!Render(d2d.Get(), wic.Get(), painter, rows, ko, accentDark, accentLight, dew, argv[1])) return 4;
+    PlaceHits(d2d.Get(), wic.Get(), painter, rows, ko, o);
+    NarrowChecks(painter, rows);
+    CommandChecks(d2d.Get(), wic.Get(), painter, work, ko);
+    painter.SamePill(dark.size.w);
+    if (!Render(d2d.Get(), wic.Get(), painter, rows, ko, o, argv[1])) return 4;
     // The 보내기 strips alone, for a closer look.
     std::wstring strip = argv[1];
     if (strip.size() > 4 && strip.ends_with(L".png")) strip.resize(strip.size() - 4);
     strip += L"-send.png";
-    if (!Render(d2d.Get(), wic.Get(), painter, say, ko, accentDark, accentLight, dew, strip.c_str())) return 5;
+    if (!Render(d2d.Get(), wic.Get(), painter, say, ko, o, strip.c_str())) return 5;
     return g_failed ? 1 : 0;
 }
