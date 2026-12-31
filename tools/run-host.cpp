@@ -7,7 +7,7 @@
 //
 //   run-host.exe <runtime dll> <mod dll> <data folder> [--root <projects>] [--values <json>] [--t3 <n>]
 //                [--bloom <settings.json>] [step ...]
-//   --bloom <file>: the cards read that file as Bloom's settings.json (its accent, glass and style) instead of
+//   --bloom <file>: the cards read that file as Bloom's settings.json (its accent and glass) instead of
 //   Bloom's own; the `bloom` step writes it
 //   --t3 <n>: the stand-in Bloom answers as for T3 sessions: every session takes words and a stop (`can`), and the
 //   question a session waits on comes with its choices (`question`: two questions, the first with long notes) once
@@ -16,9 +16,11 @@
 //   wait <ms>            pump messages for a while
 //   visible <session> <phase> <pid> <since-ms> <0|1>   expect a fresh visibility receipt
 //   show <0|1>           hide or show this test process's card window
-//   values <json>        write values.json (as Bloom does); "$log": true and the monitor are added
-//   bloom <json>         write the --bloom file (a whole settings.json, as {"uiStyle":"dew","accent":"rose"})
-//   under <0|1>          이슬's glass window must be there, below the cards' window and owning it (1), or not (0)
+//   values <json>        write values.json (as Bloom does); "$log": true and the monitor are added. A theme of
+//                        Bloom's: '"pill.uiStyle": "dew"' (glass; else "default")
+//   bloom <json>         write the --bloom file (a whole settings.json, as {"accent":"rose"})
+//   under <0|1>          the window with the cards' shadows and glass must be there, below theirs and owning it (1), or
+//                        not (0)
 //   point <i>            a pointer over the i-th card's header (posted mouse messages; the real pointer stays)
 //   away                 the pointer leaves the cards
 //   click <i> <dx> <dy>  a click on the i-th card, dx/dy DIPs from its top left (a negative dy: from its bottom)
@@ -43,11 +45,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "addon_protocol.h"
+#include "../mod/rc_records.h"
+#include <winioctl.h>
 
 namespace {
 
@@ -163,7 +169,7 @@ HWND OwnWindow(PCWSTR name) {
     return f.found;
 }
 
-// The cards' window, and the one under it that holds their glass in 이슬 (none in the default style).
+// The cards' window, and the one under it that holds their shadows and their glass.
 HWND Cards() { return OwnWindow(L"RunCardWindow_run-card"); }
 HWND Under() { return OwnWindow(L"RunCardUnder_run-card"); }
 
@@ -421,7 +427,7 @@ bool Shot(const std::wstring& path, Behind behind = Behind::Grey) {
     RECT box{}, w{};
     GetWindowRect(p, &w);
     if (GetWindowRgnBox(p, &box) == ERROR || IsRectEmpty(&box)) box = {0, 0, 400, 300};
-    // In 이슬 the picture reaches as far as the cards' shadows do (the glass's window is cut to that).
+    // The picture reaches as far as the cards' shadows do (the window under them is cut to that).
     RECT shade{};
     if (Under() && GetWindowRgnBox(Under(), &shade) != ERROR && !IsRectEmpty(&shade)) UnionRect(&box, &box, &shade);
     OffsetRect(&box, w.left, w.top);
@@ -562,9 +568,277 @@ std::string Narrow(const std::wstring& w) {
     return out;
 }
 
+// The records modes return before COM, a DLL, a window or an input hook. The survey reports totals only.
+double CpuMs() {
+    FILETIME start{}, exit{}, kernel{}, user{};
+    GetThreadTimes(GetCurrentThread(), &start, &exit, &kernel, &user);
+    auto units = [](FILETIME f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    return double(units(kernel) + units(user)) / 10000;
+}
+
+int Survey() {
+    LARGE_INTEGER hz{}, begin{}, end{};
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&begin);
+    rc::records::Store store;
+    auto roots = rc::records::Homes();
+    store.Discover(roots, true);
+    store.Poll(si::store::WallMs(), false);
+    QueryPerformanceCounter(&end);
+    printf("First look: %.2f ms, %zu roots, %llu bytes\n",
+           1000.0 * double(end.QuadPart - begin.QuadPart) / double(hz.QuadPart), roots.size(), store.bytes);
+    return 0;
+}
+
+int Records(const std::wstring& root) {
+    using namespace rc::records;
+    if (!CreateDirectoryW(root.c_str(), nullptr)) return 2;
+    auto codex = root + L"\\rollouts", omp = root + L"\\messages";
+    CreateDirectoryW(codex.c_str(), nullptr);
+    CreateDirectoryW(omp.c_str(), nullptr);
+    auto first = codex + L"\\rollout-test.jsonl", second = omp + L"\\project.jsonl";
+    auto append = [](const std::wstring& path, const std::string& data) {
+        std::unique_ptr<void, decltype(&CloseHandle)> file(
+            CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr),
+            CloseHandle);
+        DWORD n = 0;
+        return file.get() != INVALID_HANDLE_VALUE &&
+               WriteFile(file.get(), data.data(), DWORD(data.size()), &n, nullptr) && n == data.size();
+    };
+    const Ms now = *si::board::ParseTime("2025-10-11T10:00:12Z");
+    auto line = [](std::string body) { return "{\"timestamp\":\"2025-10-11T10:00:02Z\"," + body + "}\n"; };
+    auto meta = line(R"("type":"session_meta","payload":{"id":"alpha","cwd":"C:/paper"})");
+    auto start = line(R"("type":"event_msg","payload":{"type":"task_started"})");
+    auto done = line(R"("type":"event_msg","payload":{"type":"task_complete"})");
+    auto head = line(R"("type":"session","id":"beta","version":3,"cwd":"C:/paper")");
+    auto user = line(R"("type":"message","message":{"role":"user","content":"Private draft words"})");
+    auto stop = line(R"("type":"message","message":{"role":"assistant","stopReason":"aborted"})");
+    auto same = [](const si::Snapshot& snap, size_t n, bool finished) {
+        return snap.sessions.size() == n && std::all_of(snap.sessions.begin(), snap.sessions.end(), [&](auto& v) {
+                   return v.map.turnEndedAt.has_value() == finished;
+               });
+    };
+    {
+        const auto piHome = root + L"\\.pi\\agent\\sessions", main = root + L"\\.omp\\agent\\sessions";
+        const auto profile = root + L"\\.omp\\profiles\\test\\agent\\sessions";
+        const auto alternate = root + L"\\alt\\profiles\\second\\agent\\sessions";
+        const auto custom = root + L"\\custom\\sessions", direct = root + L"\\direct";
+        for (auto& dir : {piHome + L"\\--project--", main, profile, alternate, custom, direct})
+            std::filesystem::create_directories(dir);
+        std::map<std::wstring, std::wstring> env{{L"USERPROFILE", root},
+                                                 {L"PI_CONFIG_DIR", L"alt"},
+                                                 {L"PI_CODING_AGENT_DIR", L"~/custom"},
+                                                 {L"PI_CODING_AGENT_SESSION_DIR", direct}};
+        auto homes = Homes([&](const wchar_t* key) { return env[key]; });
+        Check(homes.size() == 6 && homes.at(PathKey(main)) == &kMessages && homes.at(PathKey(profile)) == &kMessages &&
+                  homes.at(PathKey(alternate)) == &kMessages && homes.at(PathKey(piHome)) == &kPi &&
+                  homes.at(PathKey(custom)) == &kPi && homes.at(PathKey(direct)) == &kPi,
+              "pi default and overrides, omp default and both profile trees");
+        env[L"PI_CODING_AGENT_SESSION_DIR"] = alternate;
+        auto overlap = Homes([&](const wchar_t* key) { return env[key]; });
+        Check(overlap.size() == 5 && overlap.at(PathKey(alternate)) == &kMessages,
+              "a shared override does not relabel an omp profile");
+        auto kept = root + L"\\kept", other = root + L"\\alt\\flat";
+        std::filesystem::create_directories(kept);
+        std::filesystem::create_directories(other);
+        auto settings = root + L"\\.pi\\agent\\settings.json";
+        auto customSettings = root + L"\\custom\\settings.json";
+        Check(append(settings, R"({"sessionDir":"~/kept","other":{"sessionDir":"~/wrong"}})") &&
+                  append(customSettings, R"({"sessionDir":" ~/alt/flat/ "})"),
+              "independent settings in the standard and custom pi agent folders");
+        auto configured = Homes([&](const wchar_t* key) { return env[key]; });
+        Check(configured.size() == overlap.size() + 2 && configured.at(PathKey(kept)) == &kPi &&
+                  configured.at(PathKey(other)) == &kMessages && configured.at(PathKey(custom)) == &kPi,
+              "settings add a local root without masking the defaults or the omp tree");
+        Check(append(settings, "{") && append(customSettings, std::string(si::store::kSettingsMax, ' ')) &&
+                  Homes([&](const wchar_t* key) { return env[key]; }) == overlap,
+              "malformed or oversized settings do not add a root");
+        Check(LocalPath(L"\\\\server\\share\\sessions", root).empty() && LocalPath(L"relative", root).empty() &&
+                  LocalPath(L"C:\\", root).empty() && LocalPath(L"~/../elsewhere", root).empty() &&
+                  LocalPath(std::wstring(L"~/kept\0hidden", 13), root).empty(),
+              "nonlocal, relative, root and ambiguous paths are not followed");
+        auto path = piHome + L"\\--project--\\different-name.jsonl";
+        auto newer = line(R"("type":"title","source":"user","title":"latest")");
+        Check(append(path, head + user) && append(main + L"\\main.jsonl", head + user) &&
+                  append(profile + L"\\copy.jsonl", newer + head + user),
+              "two providers and a resumed copy in an omp profile");
+        std::filesystem::last_write_time(main + L"\\main.jsonl",
+                                         std::filesystem::file_time_type::clock::now() - std::chrono::minutes(1));
+        Store messages;
+        messages.Discover(homes, true);
+        auto both = messages.Poll(now, false);
+        Check(same(both, 2, false) && both.sessions[0].id == "beta" && both.sessions[1].id == "beta" &&
+                  both.sessions[0].company == "omp" && both.sessions[0].title == L"latest" &&
+                  both.sessions[1].company == "pi",
+              "a raw id can belong to both providers; one newest copy per provider");
+        auto slot = newer;
+        slot.replace(slot.find("latest"), 6, "second");
+        {
+            std::unique_ptr<void, decltype(&CloseHandle)> file(
+                CreateFileW((profile + L"\\copy.jsonl").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            0, nullptr),
+                CloseHandle);
+            DWORD n = 0;
+            if (file.get() == INVALID_HANDLE_VALUE ||
+                !WriteFile(file.get(), slot.data(), DWORD(slot.size()), &n, nullptr) || n != slot.size())
+                return 2;
+        }
+        Check(append(profile + L"\\copy.jsonl", user) && messages.Poll(now, false).sessions.at(0).title == L"second",
+              "omp's title slot can change while the file grows");
+        Roots piOnly{{PathKey(piHome), &kPi}};
+        messages.Discover(piOnly, true);
+        auto live = messages.Poll(now, false);
+        auto prior = messages.bytes;
+        Check(same(live, 1, false) && same(messages.Poll(now + 240000, false), 1, false) && messages.bytes == prior,
+              "a long pi tool stays live without rereading the transcript");
+        auto quit =
+            std::unique_ptr<void, decltype(&CloseHandle)>(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        auto changed = [&] {
+            if (!messages.Wait(quit.get(), GetTickCount64() + 1500, false)) return si::Snapshot{};
+            if (messages.Changes()) messages.Discover(piOnly, true);
+            return messages.Poll(now, false);
+        };
+        Check(append(path, stop.substr(0, stop.size() - 1)) && same(changed(), 1, false) && append(path, "\n") &&
+                  same(changed(), 1, true) && messages.bytes == prior + stop.size(),
+              "pi watcher commits a split ending exactly once");
+        auto replacement = head + user + stop;
+        replacement.replace(replacement.find("beta"), 4, "next");
+        {
+            std::unique_ptr<void, decltype(&CloseHandle)> f(
+                CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr),
+                CloseHandle);
+            DWORD n = 0;
+            FILETIME changedAt{};
+            GetSystemTimeAsFileTime(&changedAt);
+            changedAt.dwLowDateTime ^= 0x100000;
+            if (f.get() == INVALID_HANDLE_VALUE ||
+                !WriteFile(f.get(), replacement.data(), DWORD(replacement.size()), &n, nullptr) ||
+                !SetFileTime(f.get(), nullptr, nullptr, &changedAt))
+                return 2;
+        }
+        auto replaced = changed();
+        Check(same(replaced, 1, true) && replaced.sessions.front().id == "next",
+              "a same-size rewrite does not keep the old pi id");
+        // On a bounded first read the old turn ended in the head and the newer user message is in the gap.
+        auto middle = std::string(96 * 1024, ' ') + "\n" + user + std::string(400 * 1024, ' ') + "\n";
+        auto call = line(
+            R"("type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"n","name":"read"}]})");
+        Store resumed;
+        Check(append(path, middle + call), "a pi turn resumed past the first-read limit");
+        resumed.Discover(piOnly, false);
+        auto tail = resumed.Poll(now, false);
+        Check(same(tail, 1, false) && tail.sessions.front().map.entries.size() == 1 && resumed.bytes <= 448 * 1024,
+              "a finished header turn cannot hide a new tool in a large pi file");
+        auto large = user;
+        large.replace(large.find("Private draft words"), 19, std::string(70000, 'x'));
+        auto named = line(R"("type":"session_info","name":"Payment page")");
+        auto late = root + L"\\late";
+        std::filesystem::create_directories(late);
+        if (!append(late + L"\\late.JSONL", head + named + large + user)) return 2;
+        Store longOpening;
+        longOpening.Discover({{late, &kPi}}, false);
+        auto hidden = longOpening.Poll(now, false);
+        Check(same(hidden, 1, false) && hidden.sessions.front().title.empty(),
+              "a later user message cannot stand in for an oversized opening");
+        auto previous = kept + L"\\old.jsonl", last = kept + L"\\new.jsonl";
+        auto later = user;
+        later.replace(later.find("10:00:02"), 8, "10:00:06");
+        Check(append(previous, head + later) && append(last, head + user + stop), "a newer copy closed the turn");
+        std::filesystem::last_write_time(previous,
+                                         std::filesystem::file_time_type::clock::now() - std::chrono::minutes(1));
+        Store copies;
+        copies.Discover({{kept, &kPi}}, false);
+        Check(same(copies.Poll(now, false), 1, true) && copies.Poll(now + kKeepDone, false).sessions.empty() &&
+                  copies.Poll(now + kKeepDone + 1000, false).sessions.empty(),
+              "a copy with a later event but an older write cannot undo or outlive a stop");
+
+        auto original = other + L"\\original.jsonl", moved = other + L"\\moved.jsonl";
+        std::string continuation =
+            R"({"timestamp":"2025-10-11T10:00:04Z","type":"session","id":"next","parentSession":"beta","continuationOf":"beta"})";
+        Check(append(original, head + user) && append(moved, continuation + "\n" + user + call),
+              "omp copied a running turn to a new session");
+        Store transfer;
+        transfer.Discover({{other, &kMessages}}, false);
+        auto only = transfer.Poll(now, false);
+        Check(same(only, 1, false) && only.sessions.front().id == "next",
+              "the continued turn owns one card under the new id");
+        auto reminder = line(R"("type":"message","message":{"role":"user","synthetic":true})");
+        reminder.replace(reminder.find("10:00:02"), 8, "10:00:05");
+        Check(append(original, reminder) && same(transfer.Poll(now, false), 1, false),
+              "an internal reminder cannot reclaim the transferred turn");
+        auto end = line(R"("type":"message","message":{"role":"assistant","stopReason":"stop"})");
+        end.replace(end.find("10:00:02"), 8, "10:00:08");
+        Check(append(moved, end) && same(transfer.Poll(now, false), 1, true) && append(original, later) &&
+                  transfer.Poll(now, false).sessions.size() == 2,
+              "the old id can start a different turn but not repeat the completion");
+    }
+    Check(append(first, meta + start) && append(second, head + user), "invented records");
+    Store reader;
+    Roots roots{{codex, &kRollout}, {omp, &kMessages}};
+    reader.Discover(roots, false);
+    auto poll = [&] { return reader.Poll(now, false); };
+    Check(same(poll(), 2, false), "both running");
+    uint64_t cold = reader.bytes;
+    poll();
+    Check(reader.bytes == cold, "unchanged records cost no read");
+    append(first, done.substr(0, done.size() - 1));
+    append(second, stop.substr(0, stop.size() - 1));
+    Check(same(poll(), 2, false), "a complete object without a newline still waits");
+    append(first, "\n");
+    append(second, "\n");
+    auto ended = poll();
+    Check(same(ended, 2, true) && !ended.sessions[0].map.turnAborted && ended.sessions[1].map.turnAborted,
+          "only the completed turn is done");
+    Check(reader.bytes == cold + done.size() + stop.size(), "partial bytes consumed once");
+    auto huge = std::string(9 * 1024 * 1024, 'q');
+    append(first, "bad json\n{\"padding\":\"" + huge + "\"," + start.substr(1));
+    append(second, "{\"padding\":\"" + huge + "\"," + user.substr(1));
+    // Resuming a recently finished log does not require a directory or last-write notification.
+    for (int i = 0; i < 4; i++) Check(same(poll(), 2, true), "still in long strings");
+    Check(same(poll(), 2, false), "both long lines committed at their newlines after broken input");
+    auto giant = codex + L"\\rollout-large.jsonl";
+    {
+        HANDLE file = CreateFileW(giant.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return 2;
+        DWORD n = 0;
+        DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &n, nullptr);
+        auto header = line(R"("type":"session_meta","payload":{"id":"big"})");
+        WriteFile(file, header.data(), DWORD(header.size()), &n, nullptr);
+        LARGE_INTEGER where{};
+        where.QuadPart = 256 * 1024 * 1024;
+        SetFilePointerEx(file, where, nullptr, FILE_BEGIN);
+        std::string tail = "\n" + start;
+        WriteFile(file, tail.data(), DWORD(tail.size()), &n, nullptr);
+        CloseHandle(file);
+    }
+    uint64_t prior = reader.bytes;
+    reader.Discover(roots, false);
+    Check(same(poll(), 3, false) && reader.bytes - prior <= 448 * 1024, "256 MiB record has a bounded first read");
+    prior = reader.bytes;
+    auto step =
+        line(R"("type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c"})") +
+        line(R"("type":"response_item","payload":{"type":"function_call_output","call_id":"c"})");
+    constexpr int rounds = 2000;
+    double cpu = 0;
+    for (int i = 0; i < rounds; i++) {
+        if (!append(giant, step)) return 2;
+        double t = CpuMs();
+        poll();
+        cpu += CpuMs() - t;
+    }
+    printf("Reader CPU %.2f ms for %d append/poll cycles, %llu bytes\n", cpu, rounds, reader.bytes - prior);
+    Check(reader.bytes - prior == step.size() * rounds, "only the appended bytes");
+    reader.Discover({}, false);
+    Check(poll().sessions.empty(), "vanished folders forgotten");
+    return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--survey") return Survey();
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--records") return Records(argv[2]);
     if (argc < 4) {
         fwprintf(stderr, L"usage: run-host <runtime dll> <mod dll> <data folder> [options] [steps]\n");
         return 2;

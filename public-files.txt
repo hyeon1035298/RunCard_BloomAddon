@@ -13,6 +13,8 @@ mod/rc_*.h                       the mod's headers: card model, drawing, placing
 mod/si/*.h                       the transcript reader the cards are made from, and drawing helpers
 tools/card-host.cpp              test program: draws the card states to PNG and checks the model
 tools/build-card-host.sh         builds it
+tools/press-check.cpp            test program: checks what a press on a card is for, without a window
+tools/build-press-check.sh       builds it
 tools/run-host.cpp               test program: runs the runtime and the mod outside explorer, with a stand-in Bloom
 tools/build-run-host.sh          builds it
 build.sh                         builds with PillTaskbar_BloomAddon's tools
