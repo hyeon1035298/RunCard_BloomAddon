@@ -354,15 +354,16 @@ inline std::optional<std::string> TurnPromptBefore(const std::wstring& path, uin
 
 // ---- window.mjs: the context window a model runs with -----------------------------------------------------
 
-// PillTaskbar's rule (ClaudeWindow): the model's own window (1M for the current models, 200k for older ones,
-// 0 for a model not Claude's), capped by settings.json `modelSettings.<model>.autoCompactWindow`, else
-// `autoCompactWindow`.
+// PillTaskbar's rule (ClaudeWindow): the model's own window (200k for the older ones, "-4-2" being where the first 4s
+// have their date, 1M for every other, those still to come too, 0 for a model not Claude's), capped by settings.json
+// `modelSettings.<model>.autoCompactWindow`, else `autoCompactWindow`.
 inline double ModelWindow(const std::optional<std::string>& model) {
     if (!model || model->rfind("claude-", 0) != 0) return 0;
-    for (const char* p : {"claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
-                          "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6"})
-        if (model->rfind(p, 0) == 0) return 1000000;
-    return 200000;
+    for (const char* p :
+         {"claude-2", "claude-3", "claude-instant", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-2",
+          "claude-opus-4-5", "claude-sonnet-4-0", "claude-sonnet-4-2", "claude-sonnet-4-5", "claude-haiku-4-5"})
+        if (model->rfind(p, 0) == 0) return 200000;
+    return 1000000;
 }
 
 // settings.json read again at most every 30 s (window.mjs makeWindowOf). Read only; never written.
